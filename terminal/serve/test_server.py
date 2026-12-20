@@ -1970,6 +1970,70 @@ class SharedPrefix(unittest.TestCase):
                 svc.prepare(msgs, None, {}, 16, req=req)
             self.assertEqual(req["strata_prefix"], {})
 
+    def test_messages_prefix_with_trailing_and_embedded_images(self):
+        """Main-engine vision requests resolve strata_prefix across trailing L3 images and L2 images inside the prefix."""
+        with tempfile.TemporaryDirectory() as d:
+            class MultiVision(ImageMarkers.FakeVision):
+                def encode(self, source):
+                    p = self.dir / (f"{source.replace('.', '_')}.sve")
+                    p.write_bytes(b"rows")
+                    return p, (4 if source == "zoom.png" else 6)
+
+            svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok,
+                          ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=MultiVision(d))
+            pad = self.tok.encode("<|image_pad|>", parse_special=True)[0]
+
+            # 1. Text-only frozen prefix + trailing L3 screenshot in the final message.
+            msgs_l3 = [
+                self.MSGS[0],
+                self.MSGS[1],
+                {"role": "user", "content": [{"type": "text", "text": "Live L3"},
+                                             {"type": "image", "source": "l3_a.png"}]},
+            ]
+            req = {"strata_prefix": {"messages": 2}}
+            ids_a, _, _ = svc.prepare(msgs_l3, None, {}, 16, req=req)
+            svc.drop_embeddings()
+            n_a = req["strata_prefix"]["tokens"]
+            self.assertEqual(self.tok.decode(ids_a[n_a:n_a + 1]), "<|im_start|>")
+            self.assertTrue(self.tok.decode(ids_a[:n_a], errors="replace").endswith("DOC<|im_end|>\n"))
+            self.assertEqual(ids_a[:n_a].count(pad), 0)
+            self.assertEqual(ids_a[n_a:].count(pad), 6)
+
+            # Replacing L3 text + screenshot keeps the exact same pinned prefix ids.
+            msgs_l3_b = [
+                self.MSGS[0],
+                self.MSGS[1],
+                {"role": "user", "content": [{"type": "text", "text": "Live L3 next beat"},
+                                             {"type": "image", "source": "l3_b.png"}]},
+            ]
+            req_b = {"strata_prefix": {"messages": 2}}
+            ids_b, _, _ = svc.prepare(msgs_l3_b, None, {}, 16, req=req_b)
+            svc.drop_embeddings()
+            self.assertEqual(req_b["strata_prefix"]["tokens"], n_a)
+            self.assertEqual(ids_a[:n_a], ids_b[:n_a])
+
+            # 2. L2 zoom image inside the frozen prefix + fresh trailing L3 screenshot.
+            msgs_zoom = [
+                self.MSGS[0],
+                {"role": "user", "content": [{"type": "text", "text": "Zoomed crop"},
+                                             {"type": "image", "source": "zoom.png"}]},
+                {"role": "user", "content": [{"type": "text", "text": "Live L3"},
+                                             {"type": "image", "source": "l3_a.png"}]},
+            ]
+            req_z = {"strata_prefix": {"messages": 2}}
+            ids_z, _, _ = svc.prepare(msgs_zoom, None, {}, 16, req=req_z)
+            svc.drop_embeddings()
+            n_z = req_z["strata_prefix"]["tokens"]
+            self.assertEqual(self.tok.decode(ids_z[n_z:n_z + 1]), "<|im_start|>")
+            self.assertEqual(ids_z[:n_z].count(pad), 4)
+            self.assertEqual(ids_z[n_z:].count(pad), 6)
+            self.assertEqual(ids_z[:n_z], svc.prepare(
+                [msgs_zoom[0], msgs_zoom[1],
+                 {"role": "user", "content": [{"type": "text", "text": "Live L3 later"},
+                                              {"type": "image", "source": "l3_b.png"}]}],
+                None, {}, 16, req={"strata_prefix": {"messages": 2}})[0][:n_z])
+            svc.drop_embeddings()
+
 
 class GpuChoice(unittest.TestCase):
     """Issue #51: the config's \"gpu\" reaches the engine as CUDA_VISIBLE_DEVICES, numbered like nvidia-smi."""

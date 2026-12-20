@@ -6272,6 +6272,7 @@ class Service:
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
             # same FIFO as the requests.
+        image_token_counts = None
         with (self._turn(cancel) if images else contextlib.nullcontext()), \
                 (self.vision.batch() if images and hasattr(self.vision, "batch") else contextlib.nullcontext()):
             if images:
@@ -6286,21 +6287,8 @@ class Service:
                 # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
                 # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
                 literal = self.tok.encode(IMAGE_PAD, parse_special=False)
-                out, k = [], 0
-                for j, t in enumerate(ids):
-                    if t == pad and j > 0 and ids[j - 1] == start:
-                        # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
-                        if k == len(encoded):
-                            raise ValueError("the prompt and its images do not match")
-                        out += [pad] * encoded[k][1]
-                        k += 1
-                    elif t == pad:
-                        out += literal
-                    else:
-                        out.append(t)
-                if k != len(encoded):
-                    raise ValueError("the prompt and its images do not match")
-                ids = out
+                image_token_counts = [cnt for _, cnt in encoded]
+                ids = self._expand_image_pads(ids, image_token_counts, pad, start, literal, exact=True)
             ctx = self.engine.max_context
             if ctx <= 0:
                 if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
@@ -6371,7 +6359,9 @@ class Service:
                 req["strata_prefix"] = {"messages": count}
                 auto_prefix = True
         if req is not None and req.get("strata_prefix") is not None:
-            req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, had_images or gguf_images)
+            req["strata_prefix"] = self.resolve_prefix(
+                req["strata_prefix"], messages, tools, kwargs, ids,
+                had_images or gguf_images, image_token_counts=image_token_counts)
             if self.inkling and not inkling_shared_ok:
                 if req["strata_prefix"]:
                     print("[strata] strata_prefix ignored: this Inkling engine does not advertise shared_prefix=1", flush=True)
@@ -6392,9 +6382,28 @@ class Service:
             return ids, level > 0.0 and not force, max_new
         return ids, thinking_enabled(kwargs), max_new
 
+    @staticmethod
+    def _expand_image_pads(ids, counts, pad, start, literal, *, exact=True):
+        """Expand template `<|vision_start|><|image_pad|>` markers into per-image pad runs; stray markers become literal text."""
+        out, k = [], 0
+        for j, t in enumerate(ids):
+            if t == pad and j > 0 and ids[j - 1] == start:
+                # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
+                if k == len(counts):
+                    raise ValueError("the prompt and its images do not match")
+                out += [pad] * counts[k]
+                k += 1
+            elif t == pad:
+                out += literal
+            else:
+                out.append(t)
+        if exact and k != len(counts):
+            raise ValueError("the prompt and its images do not match")
+        return out
+
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
-    def resolve_prefix(self, spec, messages, tools, kwargs, ids, has_images=False) -> dict:
+    def resolve_prefix(self, spec, messages, tools, kwargs, ids, has_images=False, image_token_counts=None) -> dict:
         """R1: `"strata_prefix"` marks the start of the prompt as a shared read-only prefix: a long document that many
         short questions follow.  Three ways to say where it ends: `{"messages": K}` (the first K messages), `{"message":
         I, "chars": N}` (the first N characters of message I's text: a document and its question in one message) or
@@ -6411,7 +6420,7 @@ class Service:
         for k, v in spec.items():
             if not isinstance(v, int) or isinstance(v, bool) or v < (0 if k == "message" else 1):
                 raise ValueError(f"strata_prefix.{k}: a whole number ({'0' if k == 'message' else '1'} or more)")
-        if has_images:
+        if has_images and image_token_counts is None:
             print("[strata] strata_prefix ignored: the request has images", flush=True)
             return {}
         what = ",".join(f"{k}={v}" for k, v in spec.items())
@@ -6443,8 +6452,15 @@ class Service:
                 text = text[:cut]
             if changed:
                 text, plain = unmark_think_literals(text, self.literals)
-                return self.tok.encode(text, parse_special=True, plain=plain)
-            return self.tok.encode(text, parse_special=True)
+                h_ids = self.tok.encode(text, parse_special=True, plain=plain)
+            else:
+                h_ids = self.tok.encode(text, parse_special=True)
+            if image_token_counts is not None:
+                pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+                start = self.tok.encode(VISION_START, parse_special=True)[0]
+                literal = self.tok.encode(IMAGE_PAD, parse_special=False)
+                h_ids = self._expand_image_pads(h_ids, image_token_counts, pad, start, literal, exact=False)
+            return h_ids
 
         def safe_head_ids(msgs):
             """head_ids, but a prefix the chat template will not render alone is no reason to refuse the request (#8183, #8370, #8420): Qwen's templates raise "No user query found in messages." for a
