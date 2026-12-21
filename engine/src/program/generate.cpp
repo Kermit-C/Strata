@@ -16879,6 +16879,15 @@ int main(int argc, char** argv) {
         strata::core::ConversationCache conversations(
             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
+        // STRATA_SLIDING_PREFIX=1: treat explicit `pin=N` (`strata_prefix`) as a rolling immutable-prefix cut
+        // rather than an immortal ConversationCache pin: no tail checkpoints past `pin=N`, no `c.pinned` lock,
+        // and in-place rewind when resuming at the deepest checkpoint (<= req_pin).
+        static const bool sliding_prefix = [] {
+            const char* e = std::getenv("STRATA_SLIDING_PREFIX");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        if (sliding_prefix)
+            std::fprintf(stderr, "strata serve: STRATA_SLIDING_PREFIX=1: explicit prefix cuts replace tail checkpoints without pinning\n");
         // The park pools (park_pool_policy.hpp): memory held idle between parks so a park does not pay the first touch of fresh pages.
         //   * the segment pool: one arena for the K/V buffers of parked conversations (STRATA_PARK_SEGPOOL_MIB=N sets its size, 0 turns it
         //     off; unset: min(2 GiB, a quarter of the cache); Linux only, the OS layer of Windows and macOS is not written yet: inert there);
@@ -17573,6 +17582,7 @@ int main(int argc, char** argv) {
         };
         int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
         int64_t pp_check_anchor = 0;   // #6052: where the request resumed: the periodic checkpoints sit on its grid
+        int64_t pp_ckpt_cap = -1;      // STRATA_SLIDING_PREFIX=1: do not save periodic/tail checkpoints past req_pin
         bool pp_tail_saved = false;
         // #471: the position the prompt pass has read up to (a chunk's or a window's end): what a request cancelled
         // mid-read reports as read, instead of the whole prompt
@@ -17854,11 +17864,13 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             // layer-major prefill: a sub-chunk before its super-chunk's end has the super-chunk's state - the
             // checkpoint is taken at that end instead
-            const bool periodic_checkpoint = o.prompt_cache_every > 0 && done >= pp_next_check && !sp.layer_major_mid();
+            const bool periodic_checkpoint = o.prompt_cache_every > 0 && done >= pp_next_check &&
+                (pp_ckpt_cap < 0 || done <= pp_ckpt_cap) && !sp.layer_major_mid();
             // Keep the prefill's existing chunk geometry. One extra near-tail checkpoint
             // can serve a branch whose shared prefix ends before the final cached state.
             const bool tail_checkpoint = o.prompt_cache_tail && o.prompt_cache > 0 && o.prompt_cache_every > 0 &&
-                !multi_gpu && !pp_tail_saved && pp_total - done > std::max<int64_t>(1, o.short_read) &&
+                !multi_gpu && !pp_tail_saved && (pp_ckpt_cap < 0 || done <= pp_ckpt_cap) &&
+                pp_total - done > std::max<int64_t>(1, o.short_read) &&
                 pp_total - done <= T &&   // this chunk's real size (--prefill auto chunks differ from o.prefill_chunk)
                 !sp.layer_major_mid();
             if (periodic_checkpoint || tail_checkpoint) {
@@ -25152,10 +25164,16 @@ int main(int argc, char** argv) {
             // dozen tokens, cheaper to read than the prefix's whole K/V is to copy to the host - so it is not parked:
             // N queries keep one prefix.  A request without pin=, or one that resumes anywhere else, parks as before.
             bool pin_sibling = false;
-            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
-                resume == req_pin && live_ok)
-                for (const ConvCheckpoint& c : checks)
-                    if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
+            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 && live_ok) {
+                if (sliding_prefix) {
+                    int64_t deepest = 0;
+                    for (const ConvCheckpoint& c : checks) deepest = std::max(deepest, (int64_t) c.ids.size());
+                    if (resume > 0 && resume == deepest && resume <= req_pin) pin_sibling = true;
+                } else if (resume == req_pin) {
+                    for (const ConvCheckpoint& c : checks)
+                        if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
+                }
+            }
             // The live branch past this request's resume point is only the reply this prompt replaces: the request resumes from
             // the live branch's own turn checkpoint and opens the same assistant turn there again (an OpenAI-style client's
             // next turn sends the reply back without its reasoning; an edited reply; a regenerate).  That branch is not parked:
@@ -25937,6 +25955,7 @@ int main(int argc, char** argv) {
             pp_check_anchor = resume;
             pp_next_check = reread_to > 0 || !req_ckpt ? INT64_MAX : resume + o.prompt_cache_every;   // ckpt=0: none
             pp_tail_saved = reread_to > 0 || !req_ckpt;   // ckpt=0 (#861): no tail checkpoint either
+            pp_ckpt_cap = -1;
             {
                 std::lock_guard<std::mutex> lk(part_mu);
                 part_at.clear();
@@ -27878,8 +27897,15 @@ int main(int argc, char** argv) {
             }();
             // Only add a snapshot; the existing token and image checks still decide reuse.
             // #6533: allow final turns up to 16384 tokens so branching follow-ups still find the message boundary.
-            const int64_t message_at = message_checkpoint && !multi_gpu && o.prompt_cache > 0
+            int64_t message_at = message_checkpoint && !multi_gpu && o.prompt_cache > 0
                 ? strata::program::message_checkpoint_boundary(ids, resume, turn_at, o.turn_token, 8192, 16384) : -1;
+            const bool sliding_cut = sliding_prefix && req_pin > 0 && o.prompt_cache >= 3 && req_ckpt && req_pin < n - 1;
+            if (sliding_cut) {
+                turn_at = -1;
+                message_at = -1;
+                if (root_at >= req_pin) root_at = -1;
+                pp_ckpt_cap = req_pin;
+            }
             // pin=N (opt-in): one more place the prompt is read to and checkpointed.  One pinned prefix at a time: a
             // new pin replaces the old; it needs room for the root, the pin and a rotating checkpoint
             int64_t pin_at = -1;
@@ -27899,7 +27925,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: pin=%lld ignored: the prefix must be shorter than the prompt "
                                  "(%lld tokens)\n", (long long) req_pin, (long long) n);
                 else if (req_pin > read_from) pin_at = req_pin;
-                else if (!pin_checkpoint(req_pin))
+                else if (!sliding_prefix && !pin_checkpoint(req_pin))
                     std::fprintf(stderr, "strata serve: pin=%lld: the cache has no checkpoint there to pin (it resumed from "
                                  "%lld)\n", (long long) req_pin, (long long) read_from);
             }
@@ -28006,7 +28032,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
                                          "above); the request goes on without it\n", (long long) to);
                 }
-                if (to == pin_at && !pin_checkpoint(pin_at))
+                if (!sliding_prefix && to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
                 if (trace && to == message_at)
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
