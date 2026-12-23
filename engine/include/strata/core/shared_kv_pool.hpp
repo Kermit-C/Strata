@@ -143,6 +143,9 @@ void shared_kv_release_from(SharedKvBinding& b, int64_t first_logical_page, void
 /// Truncate a session's shared KV pages past `upto_cells` (keeps logical pages [0, ceil(upto_cells / page_size))).
 void shared_kv_truncate(SessionState& s, int64_t upto_cells, void* stream = nullptr);
 
+/// Evict specific 4-token logical pages from `s`, returning 0-ref physical pages to the arena freelist.
+int64_t shared_kv_evict_pages(SessionState& s, const std::vector<int32_t>& logical_pages, void* stream = nullptr);
+
 /// Exact physical pages `shared_kv_prepare_write` would allocate for [pos0, pos0 + n_tokens), or 0 if not shared.
 int64_t shared_kv_estimate_write_pages(const SessionState& s, int64_t pos0, int64_t n_tokens);
 

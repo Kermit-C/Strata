@@ -1,5 +1,7 @@
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
+#include "strata/kernels/resink_evict.hpp"
+#include "strata/prefill/kernels.hpp"
 #include "../comm/split_dflash2.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
@@ -24142,6 +24144,9 @@ int main(int argc, char** argv) {
             // a parked conversation holding it stays parked) and a later request that resumes from it does not park the
             // branch it leaves: N queries cost one prefix, not N.  Absent = as before.
             int64_t req_pin = 0;
+            int req_evict_mode = -1, req_evict_vis = -1, req_resink = -1;
+            float req_evict_ratio = -1.0f;
+            int64_t req_evict_win = -1;
             // hold=N:ID (the server's thinking budget, GEN only): end the request after N emitted tokens unless token ID
             // (</think>) came first, with the session at exactly what was emitted (serve_hold_remaining); DONE says "hold".
             // Absent = as before.  An older engine skips the key (unknown keys are skipped), and says no "hold" in READY.
@@ -24184,6 +24189,11 @@ int main(int argc, char** argv) {
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
+                    else if (key == "evict_mode") req_evict_mode = std::clamp(std::atoi(tok.c_str() + eq + 1), 0, 2);
+                    else if (key == "evict_vis") req_evict_vis = std::max(0, std::atoi(tok.c_str() + eq + 1));
+                    else if (key == "evict_ratio") req_evict_ratio = std::clamp(fv, 0.0f, 1.0f);
+                    else if (key == "evict_win") req_evict_win = std::max<long long>(64, std::atoll(tok.c_str() + eq + 1));
+                    else if (key == "resink") req_resink = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "hold") {
                         char* he = nullptr;
                         const long long hn = std::strtoll(tok.c_str() + eq + 1, &he, 10);
@@ -24754,7 +24764,7 @@ int main(int argc, char** argv) {
             // Only where the slot is the best source (nothing parked holds more) and the turn is short enough
             // (STRATA_SLOT_READ_MAX); pictures, logprobs and a pinned prefix take the usual path.
             if (slot_read && req_slot_read && admit_slot >= 0 && !geni && req_imgs.empty() && req_logprobs < 0 &&
-                req_pin == 0 && !bs[(size_t) admit_slot].partial) {
+                req_pin == 0 && req_evict_mode <= 0 && req_resink <= 0 && !bs[(size_t) admit_slot].partial) {
                 const int b = admit_slot;
                 const ConvCheckpoint* rd_ck = nullptr;
                 int64_t rd_from = -1;
@@ -27547,7 +27557,8 @@ int main(int argc, char** argv) {
             //     layer-major Prefill::run_multi pass directly into bslot_ss[0][slot_i] + batched K-row 1st-tok verify.
             const bool kqp_coalesce_stacked = strata::core::kqp_parallel_coalesce_bgen_stacked();
             if (strata::core::kqp_parallel_coalesce_bgen() && admit_slot >= 0 && !geni && req_imgs.empty() &&
-                req_logprobs < 0 && req_pin == 0 && req_hold_n < 0 && req_bias.empty() && req_sp.greedy &&
+                req_logprobs < 0 && req_pin == 0 && req_evict_mode <= 0 && req_resink <= 0 && req_hold_n < 0 &&
+                req_bias.empty() && req_sp.greedy &&
                 hist_n == 0 && !piped && stages.empty() && !multi_gpu && !batch_df2 &&
                 !(batch_mtp && strata::core::kqp_strix_active()) && !o.vram_elastic &&
                 o.peer_device < 0 && co_set.empty() && resume == 0 && !ss.shared_kv && o.prefill_chunk > 0 &&
@@ -27958,11 +27969,80 @@ int main(int argc, char** argv) {
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
             };
+            static const int env_evict_mode = [] {
+                const char* e = std::getenv("STRATA_EVICT_MODE");
+                return (e && e[0]) ? std::clamp(std::atoi(e), 0, 2) : 0;
+            }();
+            static const int env_evict_vis = [] {
+                const char* e = std::getenv("STRATA_EVICT_VIS");
+                return (e && e[0]) ? std::max(0, std::atoi(e)) : 1;
+            }();
+            static const float env_evict_ratio = [] {
+                const char* e = std::getenv("STRATA_EVICT_RATIO");
+                return (e && e[0]) ? std::clamp(std::strtof(e, nullptr), 0.0f, 1.0f) : 0.15f;
+            }();
+            static const int64_t env_evict_win = [] {
+                const char* e = std::getenv("STRATA_EVICT_WIN");
+                return (e && e[0]) ? std::max<int64_t>(64, std::atoll(e)) : (int64_t) 2048;
+            }();
+            static const int env_resink = [] {
+                const char* e = std::getenv("STRATA_RESINK");
+                return (e && e[0]) ? (std::atoi(e) != 0 ? 1 : 0) : 0;
+            }();
+            const int eff_evict_mode = req_evict_mode >= 0 ? req_evict_mode : env_evict_mode;
+            const int eff_evict_vis = req_evict_vis >= 0 ? req_evict_vis : env_evict_vis;
+            const float eff_evict_ratio = req_evict_ratio >= 0.0f ? req_evict_ratio : env_evict_ratio;
+            const int64_t eff_evict_win = req_evict_win >= 0 ? req_evict_win : env_evict_win;
+            const bool eff_resink = (req_resink >= 0 ? req_resink : env_resink) != 0;
+            int64_t resink_seam = -1;
+#if !defined(STRATA_GPU_METAL)
+            if ((eff_evict_mode > 0 || eff_resink) && !multi_gpu && read_from > 0 && read_from < n) {
+                int64_t l1_end = 0;
+                if (o.turn_token >= 0 && n > 2) {
+                    const int64_t sys_role_tok = (ids[0] == o.turn_token) ? ids[1] : -1;
+                    for (int64_t i = 1; i + 1 < n; ++i) {
+                        if (ids[(size_t) i] == o.turn_token && ids[(size_t) (i + 1)] != sys_role_tok) {
+                            l1_end = i + 1;
+                            break;
+                        }
+                    }
+                }
+                const int64_t evict_frontier = (req_pin > 0 && req_pin <= read_from) ? req_pin : read_from;
+                const int64_t win_start = std::max<int64_t>(l1_end, evict_frontier - eff_evict_win);
+                if (eff_evict_mode > 0 && win_start > l1_end) {
+                    std::vector<std::pair<int64_t, int64_t>> l2_imgs;
+                    for (const ImgKey& ik : req_imgs) {
+                        if (ik.start >= l1_end && ik.start < evict_frontier) {
+                            int64_t ie = ik.start;
+                            while (ie < evict_frontier && ids[(size_t) ie] == kImagePad) ++ie;
+                            if (ie > ik.start) l2_imgs.push_back({ik.start, ie});
+                        }
+                    }
+                    std::vector<std::pair<int64_t, int64_t>> stale_imgs;
+                    if ((int) l2_imgs.size() > eff_evict_vis) {
+                        stale_imgs.assign(l2_imgs.begin(), l2_imgs.end() - eff_evict_vis);
+                    }
+                    const auto ev_st = strata::prefill::qsa_evict_zone_b(
+                        ss, eff_evict_mode, l1_end, win_start, read_from, stale_imgs, eff_evict_ratio, nullptr);
+                    if (trace || ev_st.vis_blocks_evicted > 0 || ev_st.text_blocks_evicted > 0) {
+                        std::fprintf(stderr,
+                                     "strata evict: mode=%d resink=%d l1=%lld win_start=%lld read_from=%lld "
+                                     "vis_evicted=%lld text_evicted=%lld text_kept=%lld phys_freed=%lld\n",
+                                     eff_evict_mode, (int) eff_resink, (long long) l1_end, (long long) win_start,
+                                     (long long) read_from, (long long) ev_st.vis_blocks_evicted,
+                                     (long long) ev_st.text_blocks_evicted, (long long) ev_st.text_blocks_kept,
+                                     (long long) ev_st.phys_pages_freed);
+                    }
+                }
+                if (eff_resink && read_from > l1_end) resink_seam = read_from;
+            }
+#endif
+            strata::kernels::ResinkPos0Scope resink_scope(resink_seam);
             bool shared_kv_oom_abort = false;
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
-                const bool win = windows_ok(at, to);
+                const bool win = (resink_seam < 0 || at != resink_seam) && windows_ok(at, to);
                 if (win && !refill(err)) {
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     return 1;

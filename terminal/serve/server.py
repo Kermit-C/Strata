@@ -1709,6 +1709,28 @@ class StrataEngine:
             pn = prefix.get("tokens")
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
+        # "strata_evict": opt-in per-request lightweight QSA block eviction + ReSink seam regeneration.
+        # Absent = 100% stock engine behavior.
+        evict = sampling.get("strata_evict")
+        if isinstance(evict, dict) and not split:
+            mode_raw = evict.get("mode")
+            mode_map = {"off": 0, "window": 1, "vis_qsa_snap": 2, "vis_snapkv": 2}
+            if isinstance(mode_raw, str) and mode_raw.lower() in mode_map:
+                keys += f" evict_mode={mode_map[mode_raw.lower()]}"
+            elif isinstance(mode_raw, int) and not isinstance(mode_raw, bool) and 0 <= mode_raw <= 2:
+                keys += f" evict_mode={mode_raw}"
+            kv_vis = evict.get("keep_vis")
+            if isinstance(kv_vis, int) and not isinstance(kv_vis, bool) and 0 <= kv_vis <= 32:
+                keys += f" evict_vis={kv_vis}"
+            kv_ratio = evict.get("keep_ratio")
+            if isinstance(kv_ratio, (int, float)) and not isinstance(kv_ratio, bool) and 0.0 <= float(kv_ratio) <= 1.0:
+                keys += f" evict_ratio={float(kv_ratio):.4f}"
+            kv_win = evict.get("window_tokens")
+            if isinstance(kv_win, int) and not isinstance(kv_win, bool) and 64 <= kv_win <= 262144:
+                keys += f" evict_win={kv_win}"
+            rs = evict.get("resink")
+            if isinstance(rs, bool):
+                keys += f" resink={1 if rs else 0}"
         # logprobs: the engine writes an `LP` line after each `T` line (an engine without them ignores
         # the key, so an older engine answers exactly as it did).  Absent = no LP lines at all.
         k = top_logprobs(sampling)
@@ -5198,8 +5220,11 @@ class Service:
         from_client = value is not None
         if value is None:
             value = self.reasoning_budget_tokens
-            if not value and not self.reasoning_budget_configured and getattr(self, "inkling", False):
-                value = self.inkling_default_budget(req.get("strata_effort"))   # Inkling: a default by level when neither the request nor the config says (0 = none)
+            if not value and not self.reasoning_budget_configured:
+                if getattr(self, "inkling", False):
+                    value = self.inkling_default_budget(req.get("strata_effort"))   # Inkling: a default by level when neither the request nor the config says (0 = none)
+                elif getattr(self, "family", None) == "qwen4" and qwen4_dialect.pin_effort_enabled():
+                    value = qwen4_dialect.BUDGET_BY_EFFORT.get(str(req.get("strata_effort") or "").lower(), 0)
         if isinstance(value, float) and value.is_integer():
             value = int(value)
         if isinstance(value, bool) or not isinstance(value, int):
@@ -6380,6 +6405,14 @@ class Service:
             if isinstance(req, dict):
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
             return ids, level > 0.0 and not force, max_new
+        if getattr(self, "family", None) == "qwen4" and isinstance(req, dict):
+            raw_eff = req.get("reasoning_effort")
+            if raw_eff is None and isinstance(req.get("reasoning"), dict):
+                raw_eff = req["reasoning"].get("effort")
+            if raw_eff is None:
+                raw_eff = (kwargs or {}).get("reasoning_effort")
+            if raw_eff is not None:
+                req["strata_effort"] = str(raw_eff).strip().lower()
         return ids, thinking_enabled(kwargs), max_new
 
     @staticmethod

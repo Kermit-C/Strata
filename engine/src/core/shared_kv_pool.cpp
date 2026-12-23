@@ -291,6 +291,31 @@ void shared_kv_truncate(SessionState& s, int64_t upto_cells, void* stream) {
     shared_kv_release_from(*s.shared_kv, keep_pages, stream);
 }
 
+int64_t shared_kv_evict_pages(SessionState& s, const std::vector<int32_t>& logical_pages, void* stream) {
+    if (!s.shared_kv || !s.shared_kv->arena || s.shared_kv->host_page_table == nullptr || logical_pages.empty())
+        return 0;
+    SharedKvBinding& b = *s.shared_kv;
+    SharedKvArena& a = *b.arena;
+    int64_t lo = b.max_pages, hi = -1, freed = 0;
+    {
+        std::lock_guard<std::mutex> lk(a.mu);
+        freed = a.core.evict_pages(b.host_page_table, b.active_pages, logical_pages);
+        for (int32_t lp : logical_pages) {
+            if (lp >= 0 && lp < b.active_pages) {
+                if (lp < lo) lo = lp;
+                if (lp > hi) hi = lp;
+            }
+        }
+    }
+    if (hi >= lo) {
+        const ScopedDevice on(a.device);
+        const size_t n_up = (size_t) (hi - lo + 1);
+        (void) cudaMemcpyAsync(b.dev_page_table + lo, b.host_page_table + lo, n_up * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream));
+    }
+    return freed;
+}
+
 int64_t shared_kv_estimate_write_pages(const SessionState& s, int64_t pos0, int64_t n_tokens) {
     if (!s.shared_kv || !s.shared_kv->arena || n_tokens <= 0) return 0;
     SharedKvBinding& b = *s.shared_kv;

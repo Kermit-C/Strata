@@ -70,3 +70,22 @@ def thinking_enabled(kwargs: dict) -> bool:
     """Does the rendered generation prompt end inside `<think>` (the parser then starts in reasoning)?  Off is `enable_thinking=False` or `reasoning_effort='off'`."""
     kw = kwargs or {}
     return kw.get("enable_thinking") is not False and str(kw.get("reasoning_effort")).lower() != "off"
+
+
+import os
+
+BUDGET_BY_EFFORT = {"low": 256, "medium": 768, "high": 1536, "xhigh": 4096}
+_ORIG_HEADER = "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}"
+_PINNED_HEADER = "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to high.' -}}"
+
+
+def pin_effort_enabled() -> bool:
+    """Opt-in (`STRATA_QWEN4_PIN_EFFORT=1`): keep Qwen4's top system header constant across effort tiers."""
+    return os.environ.get("STRATA_QWEN4_PIN_EFFORT") == "1"
+
+
+def pinned_template(source: str) -> str | None:
+    """Pin Qwen4's top system header so dynamic effort transitions preserve 100% of the KV cache prefix."""
+    if not pin_effort_enabled() or _ORIG_HEADER not in source:
+        return None
+    return source.replace(_ORIG_HEADER, _PINNED_HEADER, 1)
