@@ -1128,6 +1128,52 @@ int main() {
         check(slots.put(std::move(p4)) && !slots.make_room(one) && slots.size() == 1 && slots.evictions() == 0,
               "one slot, held by a pin: refused, nothing evicted");
     }
+    {   // sliding prefix (default): unpinned prefix cuts never lock slots across growing turns, reset, or dual tracks
+        auto make_sliding = [&](const std::vector<int32_t>& root, const std::vector<int32_t>& cut, int32_t tail_tok) {
+            std::vector<int32_t> live = cut;
+            live.push_back(tail_tok);
+            SavedConversation s = image({1});
+            s.live.ids = std::move(live);
+            ConversationCheckpoint r;
+            r.ids = root;
+            r.pinned = false;
+            r.gdn.resize(64, 1);
+            ConversationCheckpoint c;
+            c.ids = cut;
+            c.pinned = false;
+            c.gdn.resize(64, 2);
+            s.checkpoints.push_back(std::move(r));
+            s.checkpoints.push_back(std::move(c));
+            return s;
+        };
+        const std::vector<int32_t> root = {1, 2};
+        const size_t entry_bytes = make_sliding(root, {1, 2, 10, 100}, 999).bytes();
+        ConversationCache dual(entry_bytes * 4, 2);
+        std::vector<int32_t> track_none = {1, 2, 10};   // diverges at token 2 from track_low
+        std::vector<int32_t> track_low = {1, 2, 20};
+        for (int turn = 0; turn < 12; ++turn) {
+            track_none.push_back(100 + turn);
+            track_low.push_back(200 + turn);
+            auto sn = make_sliding(root, track_none, 900 + turn);
+            auto sl = make_sliding(root, track_low, 950 + turn);
+            check(!sn.pinned() && !sl.pinned(), "sliding prefix conversations stay unpinned");
+            check(dual.put(std::move(sn)), "sliding none-track parks without slot lockup");
+            check(dual.put(std::move(sl)), "sliding low-track parks beside none-track");
+            // Alternating queries with new L3 tails hit each track's deepest unpinned checkpoint and take (not borrow).
+            std::vector<int32_t> qn = track_none; qn.push_back(7777);
+            std::vector<int32_t> ql = track_low; ql.push_back(8888);
+            const auto mn = dual.best(qn, {}, true);
+            const auto ml = dual.best(ql, {}, true);
+            check(mn.tokens == (int64_t) track_none.size() && !dual.borrows(mn),
+                  "sliding none-track resumes full prefix and takes cleanly");
+            check(ml.tokens == (int64_t) track_low.size() && !dual.borrows(ml),
+                  "sliding low-track resumes full prefix and takes cleanly");
+        }
+        // Batch eviction reset back to a short prefix parks cleanly without refusing.
+        auto reset = make_sliding(root, {1, 2, 10, 501, 502}, 999);
+        check(dual.put(std::move(reset)) && dual.size() == 2,
+              "batch-eviction reset evicts stale unpinned slot instead of deadlocking");
+    }
     {   // successive extensions of one conversation with every slot full: nothing is spilled; two conversations: the evicted one is
         const size_t one = image({1,2,3}).bytes();
         ConversationCache c(one * 8, 3);

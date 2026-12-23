@@ -82435,6 +82435,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SLIDING_PREFIX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 16887,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": true,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b6907bbdba",
+   "first_date": "2026-12-21",
+   "since": "v0.2.35",
+   "last_commit": "b6907bbdba",
+   "last_date": "2026-12-21",
+   "status": "rollback",
+   "owner": "program",
+   "note": "Default on: explicit strata_prefix (pin=N) cuts replace tail checkpoints without pinning so ConversationCache rotates cleanly; =0 restores legacy immortal pin checkpoints.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SLOT_CKPT_KV_DIRECT",
    "backends": [
     "cuda-hip"

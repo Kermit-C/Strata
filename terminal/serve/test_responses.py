@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import http.client
 import io
 import json
 import socket
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -22,7 +24,7 @@ from serve.frontend import ChatTemplate  # noqa: E402
 from serve.responses import (ENCRYPTED_PREFIX, ResponsesError, collect, input_messages, prompt_made,  # noqa: E402
                              prompt_tools, request_tools, client_found_tools, template_kwargs, text_format,
                              thread_title_events)
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ChatTemplate(ROOT / "serve/chat_template.jinja")
@@ -1322,6 +1324,311 @@ class ServerCancel(Server):
         self.assertNotIn("malformed", log)
         self.assertNotIn("Traceback", log)
         self.assertEqual(state, "error")                 # the 503 nobody reads: known, and named in the pull request
+
+
+class ResponsesStrataPrefix(Server):
+    """POST /v1/responses strata_prefix (input_items / messages alias) mapping, vision pads, effort tracks & errors."""
+
+    def setUp(self):
+        super().setUp()
+        self._tmp = tempfile.TemporaryDirectory()
+        self._vision_dir = Path(self._tmp.name)
+        self._token_counts: dict[str, int] = {}
+
+        outer = self
+
+        class FakeVision:
+            def __init__(self):
+                self.dir = outer._vision_dir
+
+            def encode(self, source):
+                name = hashlib.sha256(str(source).encode("utf-8")).hexdigest()[:16]
+                p = self.dir / f"{name}.sve"
+                p.write_bytes(b"rows")
+                return p, outer._token_counts.get(source, 6)
+
+        self.svc.vision = FakeVision()
+        self.recorded: list[tuple[list[int], dict]] = []
+        orig_generate = self.engine.generate
+
+        def spy_generate(ids, max_new, sampling, cancel, embeddings=None):
+            self.recorded.append((list(ids), dict(sampling)))
+            return orig_generate(ids, max_new, sampling, cancel, embeddings=embeddings)
+
+        self.engine.generate = spy_generate
+
+    def tearDown(self):
+        super().tearDown()
+        self._tmp.cleanup()
+
+    def img_url(self, tag: str, tokens: int) -> str:
+        url = f"data:image/png;base64,{base64.b64encode(tag.encode('utf-8')).decode('ascii')}"
+        self._token_counts[url] = tokens
+        return url
+
+    def last_pin(self) -> tuple[list[int], int | None]:
+        ids, sampling = self.recorded[-1]
+        prefix = sampling.get("strata_prefix")
+        pin = prefix.get("tokens") if isinstance(prefix, dict) else None
+        return ids, pin
+
+    def test_first_beat_input_items_zero_with_instructions_matches_chat_messages_one(self):
+        img_a = self.img_url("l3_first_a", 12)
+        img_b = self.img_url("l3_first_b", 15)
+        body_a = {
+            "model": "m",
+            "instructions": "L1 desktop assistant system instructions.",
+            "tools": TOOLS,
+            "input": [{"role": "user", "content": [
+                {"type": "input_text", "text": "Beat 1"},
+                {"type": "input_image", "image_url": img_a},
+            ]}],
+            "strata_prefix": {"input_items": 0},
+        }
+        body_b = {**body_a, "input": [{"role": "user", "content": [
+            {"type": "input_text", "text": "Beat 2 different"},
+            {"type": "input_image", "image_url": img_b},
+        ]}]}
+        code_a, _ = self.post(body_a)
+        self.assertEqual(code_a, 200)
+        ids_a, pin_a = self.last_pin()
+        code_b, _ = self.post(body_b)
+        self.assertEqual(code_b, 200)
+        ids_b, pin_b = self.last_pin()
+        self.assertIsNotNone(pin_a)
+        self.assertEqual(pin_a, pin_b)
+        self.assertEqual(ids_a[:pin_a], ids_b[:pin_b])
+        self.assertEqual(self.tok.decode(ids_a[pin_a:pin_a + 1]), "<|im_start|>")
+        self.assertIn("L1 desktop assistant system instructions.", self.tok.decode(ids_a[:pin_a], errors="replace"))
+
+        # Compare directly against /v1/chat/completions {"messages": 1} with the same system + tools.
+        chat_req = {"strata_prefix": {"messages": 1}}
+        chat_msgs = [
+            {"role": "system", "content": "L1 desktop assistant system instructions."},
+            {"role": "user", "content": [{"type": "text", "text": "Beat 1"}, {"type": "image", "source": img_a}]},
+        ]
+        chat_tools = [{"name": "exec_command", "description": "Runs a command.",
+                       "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}]
+        chat_ids, _, _ = self.svc.prepare(chat_msgs, chat_tools, {}, 16, req=chat_req)
+        self.svc.drop_embeddings()
+        self.assertEqual(pin_a, chat_req["strata_prefix"]["tokens"])
+        self.assertEqual(ids_a[:pin_a], chat_ids[:chat_req["strata_prefix"]["tokens"]])
+
+        # Without instructions, input_items: 0 produces no prefix message and is cleanly ignored (never 400).
+        log = io.StringIO()
+        code_c, _ = self.post({"model": "m", "input": "only user", "strata_prefix": {"input_items": 0}}, log=log)
+        self.assertEqual(code_c, 200)
+        self.assertIsNone(self.last_pin()[1])
+        self.assertIn("ignored", log.getvalue())
+
+    def test_input_items_and_messages_alias_with_instructions_merged_calls_and_tool_images(self):
+        img_u1 = self.img_url("u1_576", 18)
+        img_tool = self.img_url("tool_576", 20)
+        img_u2 = self.img_url("u2_576", 19)
+        img_l3_a = self.img_url("l3_1024_a", 54)
+        img_l3_b = self.img_url("l3_1024_b", 60)
+        frozen_items = [
+            {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "Step 1"},
+                {"type": "input_image", "image_url": img_u1},
+            ]},
+            {"type": "reasoning", "id": "rs_1", "summary": [],
+             "content": [{"type": "reasoning_text", "text": "plan click"}]},
+            {"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": "{\"cmd\":\"click 1\"}"},
+            {"type": "function_call", "call_id": "c2", "name": "exec_command", "arguments": "{\"cmd\":\"click 2\"}"},
+            {"type": "function_call_output", "call_id": "c1", "output": [
+                {"type": "input_text", "text": "clicked 1"},
+                {"type": "input_image", "image_url": img_tool},
+            ]},
+            {"type": "function_call_output", "call_id": "c2", "output": "clicked 2"},
+            {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "Step 2"},
+                {"type": "input_image", "image_url": img_u2},
+            ]},
+        ]
+        l3_a = {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "LIVE A"},
+            {"type": "input_image", "image_url": img_l3_a},
+        ]}
+        l3_b = {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "LIVE B changed"},
+            {"type": "input_image", "image_url": img_l3_b},
+        ]}
+        pad = self.tok.encode("<|image_pad|>", parse_special=True)[0]
+
+        for field in ("input_items", "messages"):
+            with self.subTest(field=field):
+                base = {"model": "m", "store": False, "instructions": "Sys L1", "tools": TOOLS,
+                        "strata_prefix": {field: len(frozen_items)}}
+                code_a, _ = self.post({**base, "input": frozen_items + [l3_a]})
+                self.assertEqual(code_a, 200)
+                ids_a, pin_a = self.last_pin()
+                code_b, _ = self.post({**base, "input": frozen_items + [l3_b]})
+                self.assertEqual(code_b, 200)
+                ids_b, pin_b = self.last_pin()
+
+                self.assertIsNotNone(pin_a)
+                self.assertEqual(pin_a, pin_b)
+                self.assertEqual(ids_a[:pin_a], ids_b[:pin_b])
+                self.assertEqual(self.tok.decode(ids_a[pin_a:pin_a + 1]), "<|im_start|>")
+                self.assertEqual(ids_a[:pin_a].count(pad), 18 + 20 + 19)
+                self.assertEqual(ids_a[pin_a:].count(pad), 54)
+                self.assertEqual(ids_b[pin_b:].count(pad), 60)
+                self.assertIn(f"pin={pin_a}", StrataEngine.sampling_keys(self.recorded[-1][1]).split())
+
+    def test_30_heterogeneous_images_zero_token_error(self):
+        self.engine.max_context = 65536
+        pad = self.tok.encode("<|image_pad|>", parse_special=True)[0]
+        frozen = []
+        expected_l2_pads = 0
+        for i in range(24):
+            u = self.img_url(f"resp_l2_576_{i}", 18)
+            expected_l2_pads += 18
+            frozen.append({"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": f"Frame {i}"},
+                {"type": "input_image", "image_url": u},
+            ]})
+            frozen.append({"type": "function_call", "call_id": f"c_{i}", "name": "exec_command",
+                           "arguments": f"{{\"cmd\":\"step {i}\"}}"})
+            if i < 2:
+                tu = self.img_url(f"resp_zoom_1000_{i}", 42 + i * 3)
+                expected_l2_pads += 42 + i * 3
+                frozen.append({"type": "function_call_output", "call_id": f"c_{i}", "output": [
+                    {"type": "input_text", "text": f"zoom {i}"},
+                    {"type": "input_image", "image_url": tu},
+                ]})
+            else:
+                frozen.append({"type": "function_call_output", "call_id": f"c_{i}", "output": f"ok {i}"})
+        l3_live_a, l3_crop_a = self.img_url("resp_l3_a", 54), self.img_url("resp_crop_a", 11)
+        l3_live_b, l3_crop_b = self.img_url("resp_l3_b", 59), self.img_url("resp_crop_b", 14)
+        l3_a = {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "LIVE A"},
+            {"type": "input_image", "image_url": l3_live_a},
+            {"type": "input_image", "image_url": l3_crop_a},
+        ]}
+        l3_b = {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "LIVE B"},
+            {"type": "input_image", "image_url": l3_live_b},
+            {"type": "input_image", "image_url": l3_crop_b},
+        ]}
+        base = {"model": "m", "instructions": "Sys", "tools": TOOLS, "strata_prefix": {"input_items": len(frozen)}}
+        self.assertEqual(self.post({**base, "input": frozen + [l3_a]})[0], 200)
+        ids_a, pin_a = self.last_pin()
+        self.assertEqual(self.post({**base, "input": frozen + [l3_b]})[0], 200)
+        ids_b, pin_b = self.last_pin()
+        self.assertIsNotNone(pin_a)
+        self.assertEqual(pin_a, pin_b)
+        self.assertEqual(ids_a[:pin_a], ids_b[:pin_b])
+        self.assertEqual(ids_a[:pin_a].count(pad), expected_l2_pads)
+        self.assertEqual(ids_a[pin_a:].count(pad), 54 + 11)
+        self.assertEqual(ids_b[pin_b:].count(pad), 59 + 14)
+
+    def test_growing_cuts_batch_eviction_and_dual_track_effort(self):
+        self.engine.max_context = 65536
+        history = []
+        pins = []
+        for turn in range(12):
+            u = self.img_url(f"grow_{turn}", 10 + (turn % 4))
+            history.append({"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": f"Turn {turn}"},
+                {"type": "input_image", "image_url": u},
+            ]})
+            history.append({"type": "message", "role": "assistant", "content": f"Ack {turn}"})
+            l3 = {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": f"Live {turn}"},
+                {"type": "input_image", "image_url": self.img_url(f"live_{turn}", 20)},
+            ]}
+            code, _ = self.post({"model": "m", "instructions": "Sys", "tools": TOOLS,
+                                 "input": history + [l3],
+                                 "reasoning": {"effort": "none" if turn % 2 == 0 else "low"},
+                                 "strata_prefix": {"input_items": len(history)}})
+            self.assertEqual(code, 200)
+            ids, pin = self.last_pin()
+            self.assertIsNotNone(pin)
+            self.assertEqual(self.tok.decode(ids[pin:pin + 1]), "<|im_start|>")
+            pins.append(pin)
+        none_pins = pins[0::2]
+        low_pins = pins[1::2]
+        self.assertEqual(none_pins, sorted(none_pins))
+        self.assertEqual(low_pins, sorted(low_pins))
+        self.assertGreater(none_pins[-1], none_pins[0])
+        self.assertGreater(low_pins[-1], low_pins[0])
+
+        # Simulated batch eviction back to 3 turns.
+        small = history[-6:]
+        l3_after = {"type": "message", "role": "user", "content": "Live after evict"}
+        code, _ = self.post({"model": "m", "instructions": "Sys", "tools": TOOLS,
+                             "input": small + [l3_after], "reasoning": {"effort": "low"},
+                             "strata_prefix": {"input_items": len(small)}})
+        self.assertEqual(code, 200)
+        _, small_pin = self.last_pin()
+        self.assertIsNotNone(small_pin)
+        self.assertLess(small_pin, pins[-1])
+
+    def test_edge_cases_format_shift_malformed_and_no_ephemeral(self):
+        # text.format without instructions inserts a system message (+1 shift) and keeps exact prefix cut.
+        self.engine.scripts = [self.tok.encode("{\"ok\": true}<|im_end|>", parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        items = [{"role": "user", "content": "Frozen doc"}, {"role": "user", "content": "Live A"}]
+        code, _ = self.post({"model": "m", "input": items, "reasoning": {"effort": "none"},
+                             "text": {"format": {"type": "json_object"}},
+                             "strata_prefix": {"input_items": 1}})
+        self.assertEqual(code, 200)
+        ids_a, pin_a = self.last_pin()
+        code, _ = self.post({"model": "m", "input": [items[0], {"role": "user", "content": "Live B"}],
+                             "reasoning": {"effort": "none"},
+                             "text": {"format": {"type": "json_object"}},
+                             "strata_prefix": {"input_items": 1}})
+        self.assertEqual(code, 200)
+        ids_b, pin_b = self.last_pin()
+        self.assertIsNotNone(pin_a)
+        self.assertEqual(pin_a, pin_b)
+        self.assertEqual(ids_a[:pin_a], ids_b[:pin_b])
+        self.assertIn("Frozen doc", self.tok.decode(ids_a[:pin_a], errors="replace"))
+        self.assertNotIn("Live A", self.tok.decode(ids_a[:pin_a], errors="replace"))
+
+        # Cut splitting two merged function_calls of the same assistant turn is logged and ignored (never wrong cut).
+        split_items = [
+            {"role": "user", "content": "hi"},
+            {"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": "{\"cmd\":\"a\"}"},
+            {"type": "function_call", "call_id": "c2", "name": "exec_command", "arguments": "{\"cmd\":\"b\"}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "1"},
+            {"type": "function_call_output", "call_id": "c2", "output": "2"},
+            {"role": "user", "content": "live"},
+        ]
+        log = io.StringIO()
+        code, _ = self.post({"model": "m", "input": split_items, "strata_prefix": {"input_items": 2}}, log=log)
+        self.assertEqual(code, 200)
+        self.assertIsNone(self.last_pin()[1])
+        self.assertIn("ignored", log.getvalue())
+
+        # Out-of-range cut is logged and ignored, never 400.
+        log = io.StringIO()
+        code, _ = self.post({"model": "m", "input": items, "strata_prefix": {"input_items": 2}}, log=log)
+        self.assertEqual(code, 200)
+        self.assertIsNone(self.last_pin()[1])
+        self.assertIn("ignored", log.getvalue())
+
+        # Malformed strata_prefix specs return HTTP 400 in Responses error shape.
+        for bad in ({}, "x", [], {"input_items": -1}, {"input_items": True}, {"messages": 0},
+                    {"input_items": 1, "messages": 1}, {"input_items": 1, "prefill_only": True}):
+            with self.subTest(bad=bad):
+                code, r = self.post({"model": "m", "input": items, "strata_prefix": bad})
+                self.assertEqual(code, 400, (bad, r))
+                self.assertTrue((r["error"]["param"] or "").startswith("strata_prefix"), (bad, r))
+
+        # cache_control: ephemeral is NOT supported as a prefix cut on /v1/responses.
+        code, _ = self.post({"model": "m", "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "doc", "cache_control": {"type": "ephemeral"}}]},
+            {"role": "user", "content": "live"},
+        ]})
+        self.assertEqual(code, 200)
+        self.assertIsNone(self.last_pin()[1])
+
+        # Stateless contract unchanged: previous_response_id still returns 400.
+        code, r = self.post({"model": "m", "input": items, "previous_response_id": "resp_1",
+                             "strata_prefix": {"input_items": 1}})
+        self.assertEqual((code, r["error"]["param"]), (400, "previous_response_id"))
 
 
 if __name__ == "__main__":

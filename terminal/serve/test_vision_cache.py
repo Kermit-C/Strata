@@ -77,6 +77,7 @@ class VisionCacheLifetime(unittest.TestCase):
             root = Path(d)
             v = server.Vision.__new__(server.Vision)
             v.dir, v.lock, v.cache, v.cache_batches = root, threading.RLock(), {}, 0
+            v.cache_max = 64
             v.stopped = False
             pipe = EncoderPipe(root)
             v.proc = SimpleNamespace(stdin=pipe, stdout=pipe, poll=lambda: None)
@@ -310,6 +311,103 @@ class VisionCacheLifetime(unittest.TestCase):
                 v.encode(str(i))
                 self.assertLessEqual(len(v.cache), 64)
             self.assert_idle(svc, v)
+
+
+class VisionCacheDefaultsAndFastPath(unittest.TestCase):
+    @contextlib.contextmanager
+    def vision(self, cache_max=None):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            v = server.Vision.__new__(server.Vision)
+            v.dir, v.lock, v.cache, v.cache_batches = root, threading.RLock(), {}, 0
+            if cache_max is not None:
+                v.cache_max = cache_max
+            v.stopped = False
+            pipe = EncoderPipe(root)
+            v.proc = SimpleNamespace(stdin=pipe, stdout=pipe, poll=lambda: None)
+            yield v, pipe
+
+    def test_default_cache_limit_is_128_and_holds_long_history(self):
+        self.assertEqual(server.Vision.DEFAULT_CACHE_MAX, 128)
+        with self.vision() as (v, pipe):
+            imgs = [picture(i) for i in range(100)]
+            for raw in imgs:
+                v.encode(raw)
+            self.assertEqual(len(v.cache), 100)
+            self.assertEqual(pipe.calls, 100)
+            # Re-encoding all 100 hits cache with 0 new encoder calls.
+            self.assertTrue(v.all_cached(imgs))
+            for raw in imgs:
+                v.encode(raw)
+            self.assertEqual(pipe.calls, 100)
+            # Adding 40 more evicts oldest down to the 128-entry default cap.
+            for i in range(100, 140):
+                v.encode(picture(i))
+            self.assertEqual(len(v.cache), 128)
+            self.assertEqual(len(list(v.dir.glob("*.sve"))), 128)
+
+    def test_cache_hit_skips_normalize_in_encode_and_all_cached(self):
+        with self.vision() as (v, pipe):
+            # Case 1: pass-through bytes (raw == normalized).
+            raw_png = picture(1)
+            norm_calls = []
+
+            def spy_normalize(data, *, force=False):
+                norm_calls.append(data)
+                if data.startswith(b"WEBP"):
+                    return b"\x89PNG\r\n\x1a\n" + data[4:]
+                return data
+
+            with mock.patch.object(v, "normalize", side_effect=spy_normalize):
+                first = v.encode(raw_png)
+                self.assertEqual(len(norm_calls), 1)
+                self.assertEqual(pipe.calls, 1)
+                self.assertTrue(v.all_cached([raw_png]))
+                self.assertEqual(v.encode(raw_png), first)
+                self.assertEqual(len(norm_calls), 1, "pass-through cache hit must skip normalize()")
+                self.assertEqual(pipe.calls, 1)
+
+                # Case 2: transformed bytes (raw != normalized, e.g. rotated JPEG or WebP -> PNG).
+                raw_webp = b"WEBP" + (2).to_bytes(4, "big")
+                second = v.encode(raw_webp)
+                self.assertEqual(len(norm_calls), 2)
+                self.assertEqual(pipe.calls, 2)
+                self.assertTrue(v.all_cached([raw_png, raw_webp]))
+                self.assertEqual(v.encode(raw_webp), second)
+                self.assertEqual(len(norm_calls), 2, "transformed cache hit must skip normalize() via raw_key")
+                self.assertEqual(pipe.calls, 2)
+
+    def test_eviction_and_dir_reset_clean_raw_index(self):
+        with self.vision(cache_max=2) as (v, pipe):
+            norm_calls = []
+
+            def spy_normalize(data, *, force=False):
+                norm_calls.append(data)
+                return b"\x89PNG\r\n\x1a\n" + data[4:]
+
+            with mock.patch.object(v, "normalize", side_effect=spy_normalize):
+                r0 = b"WEBP" + (0).to_bytes(4, "big")
+                r1 = b"WEBP" + (1).to_bytes(4, "big")
+                r2 = b"WEBP" + (2).to_bytes(4, "big")
+                v.encode(r0)
+                v.encode(r1)
+                self.assertEqual(len(v._raw_to_key), 2)
+                # Evict r0
+                v.encode(r2)
+                self.assertEqual(len(v.cache), 2)
+                self.assertEqual(len(v._raw_to_key), 2)
+                self.assertFalse(v.all_cached([r0]))
+                # Re-encoding evicted r0 re-normalizes and re-encodes cleanly.
+                before_calls = pipe.calls
+                v.encode(r0)
+                self.assertEqual(pipe.calls, before_calls + 1)
+                # Directory wipe clears both cache and raw index.
+                for p in list(v.dir.iterdir()):
+                    p.unlink()
+                v.dir.rmdir()
+                self.assertFalse(v.all_cached([r0]))
+                self.assertEqual(v.cache, {})
+                self.assertEqual(v._raw_to_key, {})
 
 
 if __name__ == "__main__":

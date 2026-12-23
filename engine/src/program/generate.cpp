@@ -16879,15 +16879,16 @@ int main(int argc, char** argv) {
         strata::core::ConversationCache conversations(
             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
-        // STRATA_SLIDING_PREFIX=1: treat explicit `pin=N` (`strata_prefix`) as a rolling immutable-prefix cut
-        // rather than an immortal ConversationCache pin: no tail checkpoints past `pin=N`, no `c.pinned` lock,
-        // and in-place rewind when resuming at the deepest checkpoint (<= req_pin).
+        // Sliding prefix mode (default on; STRATA_SLIDING_PREFIX=0 restores legacy immortal pin):
+        // treat explicit `pin=N` (`strata_prefix`) as a rolling immutable-prefix cut rather than an immortal
+        // ConversationCache pin: no tail checkpoints past `pin=N`, no `c.pinned` lock, and in-place rewind when
+        // resuming at the deepest checkpoint (<= req_pin).
         static const bool sliding_prefix = [] {
             const char* e = std::getenv("STRATA_SLIDING_PREFIX");
-            return e != nullptr && e[0] != '\0' && e[0] != '0';
+            return e == nullptr || e[0] == '\0' || e[0] != '0';
         }();
-        if (sliding_prefix)
-            std::fprintf(stderr, "strata serve: STRATA_SLIDING_PREFIX=1: explicit prefix cuts replace tail checkpoints without pinning\n");
+        if (!sliding_prefix)
+            std::fprintf(stderr, "strata serve: STRATA_SLIDING_PREFIX=0: explicit prefix cuts use legacy pinned checkpoints\n");
         // The park pools (park_pool_policy.hpp): memory held idle between parks so a park does not pay the first touch of fresh pages.
         //   * the segment pool: one arena for the K/V buffers of parked conversations (STRATA_PARK_SEGPOOL_MIB=N sets its size, 0 turns it
         //     off; unset: min(2 GiB, a quarter of the cache); Linux only, the OS layer of Windows and macOS is not written yet: inert there);

@@ -3400,6 +3400,9 @@ class Vision:
         self.stopped = True
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
+        self.cache_max = self.DEFAULT_CACHE_MAX
+        self._raw_to_key: dict[str, str] = {}
+        self._key_to_raws: dict[str, set[str]] = {}
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
@@ -3418,6 +3421,7 @@ class Vision:
     # config without vision.max_tokens left the reader unclamped, and #3690 saw one picture become 93,700 image tokens (I7).  A key that is
     # there is the person's: 0 means no limit, as before.
     DEFAULT_MAX_TOKENS = {"gpu": 1024, "cpu": 300}
+    DEFAULT_CACHE_MAX = 128
 
     @staticmethod
     def elastic_ask_mib(cfg: dict, max_tokens: int) -> int:
@@ -3461,6 +3465,9 @@ class Vision:
         if not self.dir.is_dir():
             self.dir.mkdir(parents=True, exist_ok=True)
             self.cache.clear()
+            raw_to_key, key_to_raws = self._raw_maps()
+            raw_to_key.clear()
+            key_to_raws.clear()
             return True
         return False
 
@@ -3667,8 +3674,16 @@ class Vision:
         try:
             with self.lock:
                 self._ensure_dir()
-                return all(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] in self.cache
-                           for src in sources)
+                for src in sources:
+                    raw = src if isinstance(src, bytes) else self.load(src)
+                    raw_key = hashlib.sha256(raw).hexdigest()[:32]
+                    if self._lookup_raw(raw_key) is not None:
+                        continue
+                    key = hashlib.sha256(self.normalize(raw)).hexdigest()[:32]
+                    if key not in self.cache:
+                        return False
+                    self._remember_raw(raw_key, key)
+                return True
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
 
@@ -3767,11 +3782,46 @@ class Vision:
         im.save(out, format="PNG")
         return out.getvalue()
 
+    def _cache_limit(self) -> int:
+        return int(getattr(self, "cache_max", self.DEFAULT_CACHE_MAX))
+
+    def _raw_maps(self) -> tuple[dict[str, str], dict[str, set[str]]]:
+        return (self.__dict__.setdefault("_raw_to_key", {}),
+                self.__dict__.setdefault("_key_to_raws", {}))
+
+    def _lookup_raw(self, raw_key: str) -> str | None:
+        if raw_key in self.cache:
+            return raw_key
+        raw_to_key, _ = self._raw_maps()
+        key = raw_to_key.get(raw_key)
+        if key is not None and key in self.cache:
+            return key
+        return None
+
+    def _remember_raw(self, raw_key: str, key: str) -> None:
+        if raw_key == key:
+            return
+        raw_to_key, key_to_raws = self._raw_maps()
+        old = raw_to_key.get(raw_key)
+        if old is not None and old != key:
+            old_set = key_to_raws.get(old)
+            if old_set is not None:
+                old_set.discard(raw_key)
+        raw_to_key[raw_key] = key
+        key_to_raws.setdefault(key, set()).add(raw_key)
+
+    def _evict_key(self, key: str) -> None:
+        self.cache.pop(key)[0].unlink(missing_ok=True)
+        raw_to_key, key_to_raws = self._raw_maps()
+        for raw_key in key_to_raws.pop(key, ()):
+            if raw_to_key.get(raw_key) == key:
+                raw_to_key.pop(raw_key, None)
+
     def _trim_cache(self):
-        """The caller holds self.lock; keep at most 64 images once no batch still needs their paths."""
-        while len(self.cache) > 64:
-            old = next(iter(self.cache))
-            self.cache.pop(old)[0].unlink(missing_ok=True)
+        """The caller holds self.lock; keep at most `_cache_limit()` images once no batch still needs their paths."""
+        limit = self._cache_limit()
+        while len(self.cache) > limit:
+            self._evict_key(next(iter(self.cache)))
 
 
     @contextlib.contextmanager
@@ -3797,8 +3847,8 @@ class Vision:
 
     def encode_all(self, sources: list, cancel=None) -> list[tuple[Path, int]]:
         """encode() for every image of one request: the files of this request's earlier images are never evicted to
-        make room for a later one (#1072: with more than 64 unique images the first was deleted before the request
-        had read it).  `cancel` (#1999): a request whose client left does not encode its next pictures."""
+        make room for a later one (#1072: with more than cache_max unique images the first was deleted before the
+        request had read it).  `cancel` (#1999): a request whose client left does not encode its next pictures."""
         out: list[tuple[Path, int]] = []
         for src in sources:
             if cancel is not None and cancel.is_set():
@@ -3809,13 +3859,24 @@ class Vision:
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
         `keep`: files the caller still needs (never evicted by this call)."""
-        data = self.normalize(source if isinstance(source, bytes) else self.load(source))
+        raw = source if isinstance(source, bytes) else self.load(source)
+        raw_key = hashlib.sha256(raw).hexdigest()[:32]
+        with self.lock:
+            if self._ensure_dir() and self.alive():
+                self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
+                                            # invisible to it and every picture would fail until the server is restarted
+            hit = self._lookup_raw(raw_key)
+            if hit is not None:
+                self.cache[hit] = self.cache.pop(hit)                  # most recently used last
+                return self.cache[hit]
+        data = self.normalize(raw)
         key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
             if self._ensure_dir() and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
                                             # invisible to it and every picture would fail until the server is restarted
             if key in self.cache:
+                self._remember_raw(raw_key, key)
                 self.cache[key] = self.cache.pop(key)                  # most recently used last
                 return self.cache[key]
             if self.proc is None or self.proc.stdin is None:           # an elastic encoder not started yet, or one that was unloaded
@@ -3843,14 +3904,16 @@ class Vision:
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             self.cache[key] = (out, int(line.split()[1]))
+            self._remember_raw(raw_key, key)
             self.warn_if_over_limit(self.cache[key][1])
             if not self.cache_batches:
+                limit = self._cache_limit()
                 held = {str(p) for p in keep} | {str(out)}
                 for old in list(self.cache):                           # oldest first, but never one still in use
-                    if len(self.cache) <= 64:
+                    if len(self.cache) <= limit:
                         break
                     if str(self.cache[old][0]) not in held:
-                        self.cache.pop(old)[0].unlink(missing_ok=True)
+                        self._evict_key(old)
             return self.cache[key]
 
     def warn_if_over_limit(self, tokens: int) -> None:
@@ -9304,7 +9367,8 @@ def make_handler(svc: Service):
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
             req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored here: Codex gives every sub-agent the same key (serve/responses.py)
-            messages = responses_api.input_messages(req)
+            raw_messages = responses_api.input_messages(req)
+            messages = raw_messages
             tools, names, skipped = responses_api.request_tools(req)
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
@@ -9319,6 +9383,9 @@ def make_handler(svc: Service):
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             if validator is not None and native_format:
                 kw = {**kw, "json_schema": format_schema(responses_api.text_format(req))}
+            mapped_prefix = responses_api.map_strata_prefix(req, raw_messages, formatted_messages=messages)
+            if mapped_prefix is not None:
+                req = {**req, "strata_prefix": dict(mapped_prefix) if mapped_prefix else None}
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
             if set(skipped) - noted:
                 print(f"[strata] /v1/responses: left out the hosted tools {', '.join(sorted(set(skipped) - noted))} "
@@ -9358,6 +9425,8 @@ def make_handler(svc: Service):
                     if shown is tools:
                         raise
                     shown = tools                            # too long with the kept tools: the request as sent
+                    if mapped_prefix is not None:
+                        req = {**req, "strata_prefix": dict(mapped_prefix) if mapped_prefix else None}
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
                                                           req=req, cancel=cancel)
             except ResponsesError:

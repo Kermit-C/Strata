@@ -329,6 +329,73 @@ def input_messages(req: dict) -> list[dict]:
     return _late_system_to_user(messages)
 
 
+def map_strata_prefix(req: dict, messages: list[dict], *, formatted_messages: list[dict] | None = None) -> dict | None:
+    """Translate a `/v1/responses` `strata_prefix` spec into the internal `messages` spec for `Service.resolve_prefix()`.
+
+    Accepts `{"input_items": K}` (recommended) and its alias `{"messages": K}`, mapping `instructions` +
+    `input[0..K)` onto the converted `messages` list (handling prepended `instructions`, merged leading
+    system/developer items, merged reasoning/function_call turns, skipped `additional_tools`, tool-output
+    images, and an optional leading system directive inserted by `prepare_format`).
+
+    Also passes through `{"tokens": N}` and `{"message": I, "chars": N}` unchanged after shape validation.
+    Returns `None` when `strata_prefix` is absent, `{}` when a valid item cut cannot form a usable message-boundary
+    prefix (logged, never refused), or raises `ResponsesError` (HTTP 400) for malformed fields.
+    """
+    spec = req.get("strata_prefix")
+    if spec is None:
+        return None
+    valid_shapes = ({"input_items"}, {"messages"}, {"tokens"}, {"message", "chars"})
+    if not isinstance(spec, dict) or not spec or set(spec) not in valid_shapes:
+        raise ResponsesError(
+            'strata_prefix: {"input_items": K} (the first K input items), {"messages": K}, '
+            '{"message": I, "chars": N} or {"tokens": N}',
+            "strata_prefix",
+        )
+    for k, v in spec.items():
+        floor = 0 if k in ("message", "input_items") else 1
+        if not isinstance(v, int) or isinstance(v, bool) or v < floor:
+            raise ResponsesError(
+                f"strata_prefix.{k}: a whole number ({floor} or more)",
+                f"strata_prefix.{k}",
+            )
+    if "input_items" not in spec and "messages" not in spec:
+        return dict(spec)
+
+    key = "input_items" if "input_items" in spec else "messages"
+    cut = spec[key]
+    raw_input = req.get("input")
+    items = [{"type": "message", "role": "user", "content": raw_input}] if isinstance(raw_input, str) else raw_input
+    if not isinstance(items, list):
+        return {}
+    if cut >= len(items):
+        print(f"[strata] strata_prefix.{key}={cut} ignored: the request has {len(items)} input item(s) and the "
+              "prefix must leave at least the last one", flush=True)
+        return {}
+
+    prefix_msgs = input_messages({**req, "input": items[:cut]})
+    if not prefix_msgs:
+        print(f"[strata] strata_prefix.{key}={cut} ignored: the first {cut} input item(s) produce no prompt message",
+              flush=True)
+        return {}
+    if len(prefix_msgs) >= len(messages):
+        print(f"[strata] strata_prefix.{key}={cut} ignored: the prefix leaves no trailing message in the prompt",
+              flush=True)
+        return {}
+    if messages[:len(prefix_msgs)] != prefix_msgs:
+        print(f"[strata] strata_prefix.{key}={cut} ignored: input item {cut} merges into or reorders with the "
+              "previous prompt message", flush=True)
+        return {}
+
+    target = formatted_messages if formatted_messages is not None else messages
+    shift = len(target) - len(messages)
+    mapped = len(prefix_msgs) + shift
+    if mapped < 1 or mapped >= len(target):
+        print(f"[strata] strata_prefix.{key}={cut} ignored: mapped prefix ({mapped}) leaves no trailing message",
+              flush=True)
+        return {}
+    return {"messages": mapped}
+
+
 def _order_tool_results(messages):
     """The template places tool results by position: each run of tool messages is put in the order of the calls of
     the assistant turn before it (a client may send the results in the order they finished), then the private call

@@ -2034,6 +2034,62 @@ class SharedPrefix(unittest.TestCase):
                 None, {}, 16, req={"strata_prefix": {"messages": 2}})[0][:n_z])
             svc.drop_embeddings()
 
+    def test_messages_prefix_with_30_heterogeneous_images(self):
+        """24 L2 576x324 + 2 L2 1000x600 zoom + 2 L3 (1024x576 + 384x256) images resolve with 0-token error."""
+        with tempfile.TemporaryDirectory() as d:
+            counts = {}
+            for i in range(24):
+                counts[f"l2_576_{i}.jpg"] = 18
+            counts["zoom_1000_0.jpg"] = 42
+            counts["zoom_1000_1.jpg"] = 45
+            counts["l3_live_a.jpg"] = 54
+            counts["l3_crop_a.jpg"] = 11
+            counts["l3_live_b.jpg"] = 58
+            counts["l3_crop_b.jpg"] = 13
+
+            class HeteroVision(ImageMarkers.FakeVision):
+                def encode(self, source):
+                    p = self.dir / (f"{source.replace('.', '_')}.sve")
+                    p.write_bytes(b"rows")
+                    return p, counts[source]
+
+            svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok,
+                          ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=HeteroVision(d))
+            pad = self.tok.encode("<|image_pad|>", parse_special=True)[0]
+            l2 = [self.MSGS[0]]
+            for i in range(24):
+                l2.append({"role": "user", "content": [{"type": "text", "text": f"Frame {i}"},
+                                                       {"type": "image", "source": f"l2_576_{i}.jpg"}]})
+                l2.append({"role": "assistant", "content": f"Action {i}"})
+            l2.append({"role": "user", "content": [{"type": "text", "text": "Zooms"},
+                                                   {"type": "image", "source": "zoom_1000_0.jpg"},
+                                                   {"type": "image", "source": "zoom_1000_1.jpg"}]})
+            l2_count = len(l2)
+            l3_a = {"role": "user", "content": [{"type": "text", "text": "Live beat A"},
+                                                {"type": "image", "source": "l3_live_a.jpg"},
+                                                {"type": "image", "source": "l3_crop_a.jpg"}]}
+            l3_b = {"role": "user", "content": [{"type": "text", "text": "Live beat B completely different"},
+                                                {"type": "image", "source": "l3_live_b.jpg"},
+                                                {"type": "image", "source": "l3_crop_b.jpg"}]}
+
+            req_a = {"strata_prefix": {"messages": l2_count}}
+            ids_a, _, _ = svc.prepare(l2 + [l3_a], None, {}, 16, req=req_a)
+            svc.drop_embeddings()
+            n_a = req_a["strata_prefix"]["tokens"]
+
+            req_b = {"strata_prefix": {"messages": l2_count}}
+            ids_b, _, _ = svc.prepare(l2 + [l3_b], None, {}, 16, req=req_b)
+            svc.drop_embeddings()
+            n_b = req_b["strata_prefix"]["tokens"]
+
+            expected_l2_pads = 24 * 18 + 42 + 45
+            self.assertEqual(n_a, n_b)
+            self.assertEqual(ids_a[:n_a], ids_b[:n_b])
+            self.assertEqual(self.tok.decode(ids_a[n_a:n_a + 1]), "<|im_start|>")
+            self.assertEqual(ids_a[:n_a].count(pad), expected_l2_pads)
+            self.assertEqual(ids_a[n_a:].count(pad), 54 + 11)
+            self.assertEqual(ids_b[n_b:].count(pad), 58 + 13)
+
 
 class GpuChoice(unittest.TestCase):
     """Issue #51: the config's \"gpu\" reaches the engine as CUDA_VISIBLE_DEVICES, numbered like nvidia-smi."""
@@ -7209,6 +7265,7 @@ class VisionCacheEviction(unittest.TestCase):
         v = server.Vision.__new__(server.Vision)
         v.dir, v.cache, v.lock = d, {}, threading.RLock()
         v.cache_batches = 0
+        v.cache_max = 64
         v.load = lambda src: src
 
         class Pipe:
