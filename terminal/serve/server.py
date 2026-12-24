@@ -5262,8 +5262,11 @@ class Service:
         from_client = value is not None
         if value is None:
             value = self.reasoning_budget_tokens
-            if not value and not self.reasoning_budget_configured and getattr(self, "inkling", False):
-                value = self.inkling_default_budget(req.get("strata_effort"))   # Inkling: a default by level when neither the request nor the config says (0 = none)
+            if not value and not self.reasoning_budget_configured:
+                if getattr(self, "inkling", False):
+                    value = self.inkling_default_budget(req.get("strata_effort"))   # Inkling: a default by level when neither the request nor the config says (0 = none)
+                elif getattr(self, "family", None) == "qwen4" and qwen4_dialect.pin_effort_enabled():
+                    value = qwen4_dialect.pinned_budget(req.get("strata_effort"))
         if isinstance(value, float) and value.is_integer():
             value = int(value)
         if isinstance(value, bool) or not isinstance(value, int):
@@ -5824,13 +5827,15 @@ class Service:
             if api == "openai":
                 ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
                 if req.get("reasoning_effort") in (None, "") and not req.get("reasoning") and \
-                        "enable_thinking" not in ctk and "reasoning_effort" not in ctk:
+                        "enable_thinking" not in ctk and "reasoning_effort" not in ctk and "thinking_mode" not in ctk:
                     req["reasoning_effort"] = effort
+                    req["strata_shared_effort"] = True
             elif not req.get("thinking") and not req.get("output_config"):
                 if effort == "none":
                     req["thinking"] = {"type": "disabled"}
                 else:
                     req["output_config"] = {"effort": effort}
+                req["strata_shared_effort"] = True
         return req
 
     def start_telemetry(self):
@@ -6447,6 +6452,17 @@ class Service:
             if isinstance(req, dict):
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
             return ids, level > 0.0 and not force, max_new
+        if getattr(self, "family", None) == "qwen4" and isinstance(req, dict) and not req.get("strata_shared_effort"):
+            raw_eff = req.get("reasoning_effort")
+            if raw_eff is None and isinstance(req.get("reasoning"), dict):
+                raw_eff = req["reasoning"].get("effort")
+            if raw_eff is None and isinstance(req.get("chat_template_kwargs"), dict):
+                ctk = req["chat_template_kwargs"]
+                raw_eff = ctk.get("reasoning_effort") if ctk.get("reasoning_effort") is not None else ctk.get("thinking_mode")
+            if raw_eff is None and isinstance(req.get("output_config"), dict):
+                raw_eff = req["output_config"].get("effort")
+            if raw_eff is not None and raw_eff != "":
+                req["strata_effort"] = str(raw_eff).strip().lower()
         return ids, thinking_enabled(kwargs), max_new
 
     @staticmethod
@@ -10646,6 +10662,19 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     line = thinking_level_line(svc.config_effort, svc.inkling, level_source)
     if line:
         print(line, flush=True)
+    if qwen4_kind.is_qwen4(cfg):
+        try:
+            pin_level = qwen4_dialect.pinned_effort_level()
+            if pin_level is not None:
+                pin_budgets = qwen4_dialect.pinned_budgets()
+                print(
+                    f"[strata] Qwen4 pinned effort header: {pin_level} "
+                    f"(STRATA_QWEN4_PIN_EFFORT; budgets low={pin_budgets['low']} medium={pin_budgets['medium']} "
+                    f"high={pin_budgets['high']} xhigh={pin_budgets['xhigh']})",
+                    flush=True,
+                )
+        except ValueError as e:
+            raise SystemExit(f"[strata] {e}")
     svc.codex_thread_titles = cfg.get("codex_thread_titles") is True    # #923: opt-in, off by default
     svc.codex_compaction_cache = cfg.get("codex_compaction_cache") is True   # #924: opt-in, off by default
     try:
