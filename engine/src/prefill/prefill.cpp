@@ -93,6 +93,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_pattn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/kernels/resink_evict.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
@@ -6296,9 +6297,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y, gdn_y_bf16_ptr,
                                                               qkvz_cat_done ? (C + ZV) : 0, qkvz_cat_done ? (C + ZV) : 0, qkv_is_bf16, z_is_bf16);
 #endif
-                    if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    const bool resink_here = !kva_state_only && p0 == strata::kernels::resink_pos0_at() && T >= 1;
+                    if (!resink_here && !fused_gdn) {
+                        gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    } else if (resink_here) {
+                        fused_gdn = false;
+                        gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                        gdn_resink_conv_pos0(m.qkv, (const float*) wc->data, m.hbuf, EPS, m.cs);
+                    }
                     pt.mark(kPfGdnRec, cs);
                     if (fused_gdn) {
+                    } else if (resink_here) {
+                        const float* z_ptr = qkvz_cat_done ? (m.qkv + C) : m.z;
+                        gdn_resink_prep_pos0(m.hbuf, m.gate, m.beta, z_ptr, (const float*) wnm->data, EPS, m.cs);
+                        gdn_recurrence(state, m.hbuf, m.gate, m.beta, z_ptr, (const float*) wnm->data, EPS, m.y, m.y_h,
+                                       T, m.cs, ld_y);
+                        gdn_resink_apply_pos0(m.y_h, gdn_y_bf16, m.cs);
                     } else if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
                         gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, m.cs);
                     else
@@ -6412,6 +6426,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
                     const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
+                    const bool resink_qsa_here = !kva_state_only && p0 == strata::kernels::resink_pos0_at() && T >= 1;
+                    if (resink_qsa_here) {
+                        qsa_resink_save_v0(kv_cat_done ? (m.Kc + kKvW) : m.Vc, m.cs);
+                    }
                     if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                         // streamed: each half writes its part of the host copy and of the staging pool
                         strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
@@ -6476,6 +6494,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             strata::kernels::native_qsa_indexer_append(m.idx_raw + t * 128, step_t + strata::kernels::kStepPos, 0,
                                                                        (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                                        strata::kernels::rope_scaling(), m.cs);
+                        }
+                        if (!kva_state_only && p0 == strata::kernels::resink_pos0_at() && ((p0 / 4 + 1) * 4 <= p0 + T)) {
+                            qsa_pin_resink_block(qsa_index, st.idx_pooled, p0 / 4, m.cs);
                         }
                     } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                     // KVA: the KV pages and the indexer's keys/pool are complete for this chunk.  Nothing that
@@ -6595,6 +6616,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                 m.sel_batch, m.max_blocks, m.cap, m.attn, m.cs);
                         }
 #endif
+                    }
+                    if (strata::kernels::qsa_sentinels_active()) {
+                        qsa_cache_last_queries(qsa_index, m.q_idx, T, m.cs);
                     }
                     // STRATA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
                     // Per tile of 16 queries: the union of their selected cells against the sum of their widths.
@@ -6751,6 +6775,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                     pt.mark(kPfQsa, cs);
                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
+                    if (resink_qsa_here) {
+                        qsa_resink_apply_v0_out16(m.Qf, m.attn_h, qsa_o_bf16, m.cs);
+                    }
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a, qsa_o_bf16 ? m.attn_h : nullptr)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
@@ -11489,9 +11516,21 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0, &gdn_y_bf16);
 #endif
-                        if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
+                        const bool resink_here_lm = p0 == strata::kernels::resink_pos0_at() && T >= 1;
+                        if (!resink_here_lm && !fused_gdn) {
+                            gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
+                        } else if (resink_here_lm) {
+                            fused_gdn = false;
+                            gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
+                            gdn_resink_conv_pos0(m.qkv, (const float*) wc->data, m.hbuf, EPS, cs);
+                        }
                         pt.mark(kPfGdnRec, cs);
-                        if (!fused_gdn)
+                        if (resink_here_lm) {
+                            gdn_resink_prep_pos0(m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, cs);
+                            gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y,
+                                           m.y_h, T, cs);
+                            gdn_resink_apply_pos0(m.y_h, gdn_y_bf16, cs);
+                        } else if (!fused_gdn)
                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
                         pt.mark(kPfGdnOut, cs);
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, 0, gdn_y_bf16 ? m.y_h : nullptr)) return false;
@@ -11534,6 +11573,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
                         const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
                         const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
+                        const bool resink_qsa_lm = p0 == strata::kernels::resink_pos0_at() && T >= 1;
+                        if (resink_qsa_lm) {
+                            qsa_resink_save_v0(m.Vc, cs);
+                        }
                         if (st.kv_hybrid) {
                             // streamed: each half writes its part of the host copy and of the staging pool
                             strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, cs);
@@ -11593,6 +11636,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                            (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                                            strata::kernels::rope_scaling(), cs);
                             }
+                            if (p0 == strata::kernels::resink_pos0_at() && ((p0 / 4 + 1) * 4 <= p0 + T)) {
+                                qsa_pin_resink_block(qsa_index, st.idx_pooled, p0 / 4, cs);
+                            }
                         } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                         pt.mark(kPfQsaSel, cs);
                         for (int64_t q0 = 0; q0 < T; q0 += m.sel_batch) {
@@ -11608,6 +11654,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                   m.max_blocks, s, m.sel_scores, cs, active);
                             strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                             m.sel_ids + q0 * m.cap, cs, active);
+                        }
+                        if (strata::kernels::qsa_sentinels_active()) {
+                            qsa_cache_last_queries(qsa_index, m.q_idx, T, cs);
                         }
                         const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                                            : core::qsa_attn_pools(st);
@@ -11628,6 +11677,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
                         pt.mark(kPfQsa, cs);
                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+                        if (resink_qsa_lm) {
+                            qsa_resink_apply_v0_out16(m.Qf, m.attn_h, qsa_o_bf16, cs);
+                        }
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, 0, qsa_o_bf16 ? m.attn_h : nullptr)) return false;
                         ++qsa_index;
                     } else {

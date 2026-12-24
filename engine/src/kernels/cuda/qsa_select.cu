@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/resink_evict.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -44,6 +45,70 @@ __device__ __forceinline__ uint32_t order_key(float s) {
     const uint32_t b = __float_as_uint(v);
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
+
+// CUDA-Graph-safe sentinel epilogue: fixed 256-CTA x-grid when active_blocks <= 0 so captured decode
+// graphs launch constant grid dimensions while reading live n_bid from device `steps`.
+__global__ void apply_pooled_sentinels_kernel(const float* __restrict__ pooled, const int32_t* __restrict__ steps,
+                                              int64_t max_blocks, float* __restrict__ scores) {
+    const int64_t qi = blockIdx.y;
+    const int64_t n_bid = steps[qi * kStepCount + kStepNBid];
+    const int64_t lim = n_bid < max_blocks ? n_bid : max_blocks;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; b < lim; b += stride) {
+        const float k0 = pooled[b * IDX_DIM];
+        if (k0 <= -kQsaPooledSentinelThr) {
+            scores[qi * max_blocks + b] = kQsaEvictedScore;
+        } else if (k0 >= kQsaPooledSentinelThr) {
+            scores[qi * max_blocks + b] = kQsaSinkBonusScore;
+        }
+    }
+}
+
+__global__ void apply_pooled_sentinels_groups_kernel(QsaScoreGroups groups, const int32_t* __restrict__ steps,
+                                                     int64_t max_blocks, float* __restrict__ scores) {
+    const int g = blockIdx.y;
+    if (g >= groups.ng) return;
+    const float* pooled = groups.pooled[g];
+    if (!pooled) return;
+    const int q0 = groups.first[g], nt = groups.ntok[g];
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int r = 0; r < nt; ++r) {
+        const int64_t qi = q0 + r;
+        const int64_t n_bid = steps[qi * kStepCount + kStepNBid];
+        const int64_t lim = n_bid < max_blocks ? n_bid : max_blocks;
+        for (int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; b < lim; b += stride) {
+            const float k0 = pooled[b * IDX_DIM];
+            if (k0 <= -kQsaPooledSentinelThr) {
+                scores[qi * max_blocks + b] = kQsaEvictedScore;
+            } else if (k0 >= kQsaPooledSentinelThr) {
+                scores[qi * max_blocks + b] = kQsaSinkBonusScore;
+            }
+        }
+    }
+}
+
+inline void launch_pooled_sentinels(const float* pooled, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                                    float* scores, void* stream, int64_t active_blocks) {
+    if (!pooled || !steps || !scores || nq <= 0 || max_blocks <= 0) return;
+    const unsigned gx = active_blocks > 0
+                            ? (unsigned) std::min<int64_t>(256, std::max<int64_t>(1, (active_blocks + 255) / 256))
+                            : 64u;
+    apply_pooled_sentinels_kernel<<<dim3(gx, (unsigned) nq), 256, 0, (cudaStream_t) stream>>>(
+        pooled, steps, max_blocks, scores);
+}
+
+struct PooledSentinelGuard {
+    const float* pooled;
+    const int32_t* steps;
+    int64_t nq, max_blocks, active_blocks;
+    float* scores;
+    void* stream;
+    bool armed = false;
+    ~PooledSentinelGuard() {
+        if (armed && qsa_sentinels_active())
+            launch_pooled_sentinels(pooled, steps, nq, max_blocks, scores, stream, active_blocks);
+    }
+};
 
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const float* __restrict__ pooled,
                                                                         const float* __restrict__ dead,
@@ -2559,6 +2624,27 @@ struct ScoreSlotKeys {
     const float* pooled[MQ];
     const float* dead[MQ];
 };
+
+__global__ void apply_pooled_sentinels_slots_kernel(ScoreSlotKeys keys, const int32_t* __restrict__ steps,
+                                                    int64_t max_blocks, float* __restrict__ scores) {
+    const unsigned qi = blockIdx.y;
+    const float* pooled = keys.pooled[0];
+#pragma unroll
+    for (unsigned i = 1; i < MQ; ++i)
+        if (qi == i) pooled = keys.pooled[i];
+    if (!pooled) return;
+    const int64_t n_bid = steps[(size_t) qi * kStepCount + kStepNBid];
+    const int64_t lim = n_bid < max_blocks ? n_bid : max_blocks;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; b < lim; b += stride) {
+        const float k0 = pooled[b * IDX_DIM];
+        if (k0 <= -kQsaPooledSentinelThr) {
+            scores[(size_t) qi * max_blocks + b] = kQsaEvictedScore;
+        } else if (k0 >= kQsaPooledSentinelThr) {
+            scores[(size_t) qi * max_blocks + b] = kQsaSinkBonusScore;
+        }
+    }
+}
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_kernel(ScoreSlotKeys keys,
                                                                               const float* __restrict__ q_idx,
                                                                               const int32_t* __restrict__ steps,
@@ -3684,6 +3770,9 @@ bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead
     }
     block_scores_slots_kernel<<<dim3(256, (unsigned) nq), SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
         keys, q_idx, steps, max_blocks, scores, scores_early_exit());
+    if (qsa_sentinels_active())
+        apply_pooled_sentinels_slots_kernel<<<dim3(64, (unsigned) nq), 256, 0, (cudaStream_t) stream>>>(
+            keys, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_slots: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
@@ -3722,6 +3811,9 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
         block_scores_slot_groups_multi_kernel<<<grid, SCORE_WARPS * 32, 0, st>>>(groups, q_idx, steps, max_blocks,
                                                                                  scores, scores_early_exit());
     }
+    if (qsa_sentinels_active())
+        apply_pooled_sentinels_groups_kernel<<<dim3(64, (unsigned) groups.ng), 256, 0, st>>>(
+            groups, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_slot_groups: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
@@ -3873,6 +3965,7 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         std::fprintf(stderr, "qsa_block_scores: unsupported indexer geometry\n");
         std::exit(1);
     }
+    PooledSentinelGuard sentinel_guard{pooled, steps, nq, max_blocks, active_blocks, scores, stream, true};
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if ((strata::core::r9700_q4_qsa_scores_thread() || strata::core::kqp_amd_dec()) && scores_multi_on() && active_blocks <= 0 && nq >= 4 && nq <= 32) {
         cudaStream_t st = (cudaStream_t) stream;
@@ -4012,6 +4105,7 @@ bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* 
     else if (n == 6) block_scores_rows_smem_kernel<6><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
     else if (n == 7) block_scores_rows_smem_kernel<7><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
     else block_scores_rows_smem_kernel<8><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+    if (qsa_sentinels_active()) launch_pooled_sentinels(pooled, steps, nq, max_blocks, scores, stream, -1);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
@@ -4027,6 +4121,12 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
     static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
     block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(nullptr, nullptr, q_idx, steps, (int) nq,
                                                                                  max_blocks, scores, early, rows);
+    if (qsa_sentinels_active()) {
+        ScoreSlotKeys keys{};
+        for (int64_t z = 0; z < nq; ++z) { keys.pooled[z] = rows.pooled[z]; keys.dead[z] = rows.dead[z]; }
+        apply_pooled_sentinels_slots_kernel<<<dim3(64, (unsigned) nq), 256, 0, (cudaStream_t) stream>>>(
+            keys, steps, max_blocks, scores);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
@@ -4035,6 +4135,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * TC_QT) return false;
+    PooledSentinelGuard sentinel_guard{pooled, steps, nq, max_blocks, active_blocks, scores, stream, false};
 #if defined(__HIPCC__)
     // AMD: the gfx12 (RDNA4) WMMA scorer, opt-in (STRATA_SELECT_WMMA=1): it selects slightly differently from the warp
     // kernel (254/256 queries the same), so the default keeps the warp kernel; every other target keeps it too (false)
@@ -4244,6 +4345,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
                 dead, q_idx, steps, max_blocks, scores);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc (fp16x3): %s\n", cudaGetErrorString(e)); std::exit(1); }
+            sentinel_guard.armed = true;
             return true;
         }
     }
@@ -4269,6 +4371,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc (f16): %s\n", cudaGetErrorString(e)); std::exit(1); }
+            sentinel_guard.armed = true;
             return true;
         }
     }
@@ -4287,6 +4390,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc (v2): %s\n", cudaGetErrorString(e)); std::exit(1); }
+        sentinel_guard.armed = true;
         return true;
     }
     static bool attr[64] = {};   // the shared-memory opt-in is per device (a layer split runs it on several)
@@ -4306,6 +4410,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    sentinel_guard.armed = true;
     return true;
 #endif
 }
@@ -5880,6 +5985,7 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
     tp_full_kernel<<<dim3((unsigned) (ranges < 32 ? ranges : 32), qtiles), 128, bytes, st>>>(pooled, q_idx, steps, nq,
                                                                                              max_blocks, reach, tiles,
                                                                                              scores);
+    if (qsa_sentinels_active()) launch_pooled_sentinels(pooled, steps, nq, max_blocks, scores, stream, active_blocks);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa two-pass scores: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;

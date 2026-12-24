@@ -1709,6 +1709,28 @@ class StrataEngine:
             pn = prefix.get("tokens")
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
+        # "strata_evict": opt-in per-request lightweight QSA block eviction + ReSink seam regeneration.
+        # Absent = 100% stock engine behavior.
+        evict = sampling.get("strata_evict")
+        if isinstance(evict, dict) and not split:
+            mode_raw = evict.get("mode")
+            mode_map = {"off": 0, "window": 1, "vis_qsa_snap": 2, "vis_snapkv": 2}
+            if isinstance(mode_raw, str) and mode_raw.lower() in mode_map:
+                keys += f" evict_mode={mode_map[mode_raw.lower()]}"
+            elif isinstance(mode_raw, int) and not isinstance(mode_raw, bool) and 0 <= mode_raw <= 2:
+                keys += f" evict_mode={mode_raw}"
+            kv_vis = evict.get("keep_vis")
+            if isinstance(kv_vis, int) and not isinstance(kv_vis, bool) and 0 <= kv_vis <= 32:
+                keys += f" evict_vis={kv_vis}"
+            kv_ratio = evict.get("keep_ratio")
+            if isinstance(kv_ratio, (int, float)) and not isinstance(kv_ratio, bool) and 0.0 <= float(kv_ratio) <= 1.0:
+                keys += f" evict_ratio={float(kv_ratio):.4f}"
+            kv_win = evict.get("window_tokens")
+            if isinstance(kv_win, int) and not isinstance(kv_win, bool) and 64 <= kv_win <= 262144:
+                keys += f" evict_win={kv_win}"
+            rs = evict.get("resink")
+            if isinstance(rs, bool):
+                keys += f" resink={1 if rs else 0}"
         # logprobs: the engine writes an `LP` line after each `T` line (an engine without them ignores
         # the key, so an older engine answers exactly as it did).  Absent = no LP lines at all.
         k = top_logprobs(sampling)

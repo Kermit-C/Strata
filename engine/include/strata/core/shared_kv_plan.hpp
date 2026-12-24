@@ -12,6 +12,8 @@
 
 namespace strata::core {
 
+inline constexpr int32_t kSharedKvEvictedPage = -2;
+
 struct SharedKvCowCopy {
     int32_t src = -1;
     int32_t dst = -1;
@@ -99,6 +101,32 @@ struct SharedKvPageCore {
         return owned;
     }
 
+    int64_t evict_pages(int32_t* host_pt, int64_t active_pages, const std::vector<int32_t>& logical_pages) {
+        if (host_pt == nullptr || active_pages <= 0 || logical_pages.empty()) return 0;
+        int64_t freed = 0;
+        for (int32_t lp : logical_pages) {
+            if (lp < 0 || lp >= active_pages) continue;
+            const int32_t phys = host_pt[lp];
+            if (phys >= 0) {
+                if ((size_t) phys < refcount.size() && refcount[(size_t) phys] > 0) {
+                    --refcount[(size_t) phys];
+                    if (refcount[(size_t) phys] == 0) {
+                        free_list.push_back(phys);
+                        --used_pages;
+                        ++free_ops;
+                        ++freed;
+                    }
+                }
+                host_pt[lp] = kSharedKvEvictedPage;
+            }
+        }
+        if (freed > 0) {
+            ++evict_ops;
+            evicted_pages += (uint64_t) freed;
+        }
+        return freed;
+    }
+
     void release_from(int32_t* host_pt, int64_t& active_pages, int64_t first_logical_page) {
         if (host_pt == nullptr) return;
         if (first_logical_page < 0) first_logical_page = 0;
@@ -114,6 +142,8 @@ struct SharedKvPageCore {
                         ++free_ops;
                     }
                 }
+                host_pt[p] = -1;
+            } else if (phys == kSharedKvEvictedPage) {
                 host_pt[p] = -1;
             }
         }
@@ -190,18 +220,24 @@ struct SharedKvPageCore {
             return false;
         }
         for (int64_t p = 0; p < n_pages_out; ++p) {
-            if (from_pt[p] < 0) {
+            if (from_pt[p] == -1) {
                 err = "shared_kv_pool: share_prefix encountered unmapped source page " + std::to_string(p);
                 return false;
             }
         }
         // Increment source refcounts first so shared pages never drop to 0 during target release.
-        for (int64_t p = 0; p < n_pages_out; ++p) ++refcount[(size_t) from_pt[p]];
+        int64_t mapped_shared = 0;
+        for (int64_t p = 0; p < n_pages_out; ++p) {
+            if (from_pt[p] >= 0) {
+                ++refcount[(size_t) from_pt[p]];
+                ++mapped_shared;
+            }
+        }
         release_from(to_pt, to_active, 0);
         for (int64_t p = 0; p < n_pages_out; ++p) to_pt[p] = from_pt[p];
         to_active = n_pages_out;
         ++prefix_share_calls;
-        prefix_shared_pages += (uint64_t) n_pages_out;
+        prefix_shared_pages += (uint64_t) mapped_shared;
         return true;
     }
 
@@ -213,22 +249,30 @@ struct SharedKvPageCore {
             err = "shared_kv_pool: clone_prefix page count exceeds max_pages";
             return false;
         }
-        src_pages.resize((size_t) n_pages);
-        dst_pages.resize((size_t) n_pages);
+        src_pages.clear();
+        dst_pages.clear();
+        int64_t need_pages = 0;
         for (int64_t p = 0; p < n_pages; ++p) {
-            if (from_pt[p] < 0) {
+            if (from_pt[p] == -1) {
                 err = "shared_kv_pool: clone_prefix encountered unmapped source page " + std::to_string(p);
                 return false;
             }
-            src_pages[(size_t) p] = from_pt[p];
+            if (from_pt[p] >= 0) ++need_pages;
         }
+        std::vector<int32_t> saved_from(from_pt, from_pt + n_pages);
         release_from(to_pt, to_active, 0);
-        if ((int64_t) free_list.size() < n_pages) {
+        if ((int64_t) free_list.size() < need_pages) {
             err = "shared_kv_pool: clone_prefix out of physical pages (" + std::to_string(used_pages) + "/" +
-                  std::to_string(total_pages) + ", need " + std::to_string(n_pages) + ")";
+                  std::to_string(total_pages) + ", need " + std::to_string(need_pages) + ")";
             return false;
         }
+        src_pages.reserve((size_t) need_pages);
+        dst_pages.reserve((size_t) need_pages);
         for (int64_t p = 0; p < n_pages; ++p) {
+            if (saved_from[(size_t) p] == kSharedKvEvictedPage) {
+                to_pt[p] = kSharedKvEvictedPage;
+                continue;
+            }
             const int32_t np = free_list.back();
             free_list.pop_back();
             refcount[(size_t) np] = 1u;
@@ -236,19 +280,24 @@ struct SharedKvPageCore {
             if (used_pages > peak_used_pages) peak_used_pages = used_pages;
             ++alloc_ops;
             to_pt[p] = np;
-            dst_pages[(size_t) p] = np;
+            src_pages.push_back(saved_from[(size_t) p]);
+            dst_pages.push_back(np);
         }
         to_active = n_pages;
         return true;
     }
 };
 
-/// Coalesce contiguous runs in a page table (for save/restore transfers).
+/// Coalesce contiguous runs in a page table (for save/restore transfers), skipping intentionally evicted pages.
 inline bool shared_kv_coalesce_runs(const int32_t* host_pt, int64_t n_pages,
                                     std::vector<SharedKvPageRun>& runs, std::string& err) {
     runs.clear();
     for (int64_t p = 0; p < n_pages;) {
         const int32_t phys0 = host_pt[p];
+        if (phys0 == kSharedKvEvictedPage) {
+            ++p;
+            continue;
+        }
         if (phys0 < 0) {
             err = "shared_kv_pool: encountered unmapped logical page " + std::to_string(p);
             return false;
