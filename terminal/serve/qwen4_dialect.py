@@ -15,6 +15,8 @@ transcripts: every prompt token count equal, 8 turns up to 55,708 tokens):
 """
 from __future__ import annotations
 
+import os
+
 SIGNATURE = "Reasoning effort is set to"            # the system header every Qwen4 prompt starts with (template source)
 EFFORTS = ("xhigh", "high", "low", "off")
 EOS_IDS = (248046, 248044)                          # <|im_end|>, <|endoftext|>
@@ -70,3 +72,34 @@ def thinking_enabled(kwargs: dict) -> bool:
     """Does the rendered generation prompt end inside `<think>` (the parser then starts in reasoning)?  Off is `enable_thinking=False` or `reasoning_effort='off'`."""
     kw = kwargs or {}
     return kw.get("enable_thinking") is not False and str(kw.get("reasoning_effort")).lower() != "off"
+
+
+BUDGET_BY_EFFORT = {
+    "low": 256,
+    "medium": 768,
+    "high": 1536,
+    "xhigh": 4096,
+    "max": 4096,
+    "maximum": 4096,
+}
+_ORIG_HEADER = "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}"
+_PINNED_HEADER = "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to high.' -}}"
+
+
+def pin_effort_enabled() -> bool:
+    """Opt-in (`STRATA_QWEN4_PIN_EFFORT=1`): keep Qwen4's top system header constant across effort tiers."""
+    return os.environ.get("STRATA_QWEN4_PIN_EFFORT") == "1"
+
+
+def pinned_template(source: str) -> str | None:
+    """Pin Qwen4's top system header so dynamic effort transitions preserve 100% of the KV cache prefix."""
+    if not pin_effort_enabled() or _ORIG_HEADER not in source:
+        return None
+    return source.replace(_ORIG_HEADER, _PINNED_HEADER, 1)
+
+
+def pinned_budget(effort) -> int:
+    """Default thinking budget for an explicit client effort under `STRATA_QWEN4_PIN_EFFORT=1` (0: uncapped/off)."""
+    if effort is None or effort is False:
+        return 0
+    return BUDGET_BY_EFFORT.get(str(effort).strip().lower(), 0)

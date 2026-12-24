@@ -102,5 +102,74 @@ class Parser(unittest.TestCase):
         self.assertEqual([e.call.arguments for e in ev if e.kind == "tool_call"], [{"city": "75001"}])       # the reference encoder returns int 75001; the HF compat note says string
 
 
+class PinnedEffort(unittest.TestCase):
+    def test_default_off_leaves_template_and_golden_unchanged(self):
+        from unittest import mock
+        with mock.patch.dict("os.environ", {}, clear=False):
+            os_env = dict(__import__("os").environ)
+            os_env.pop("STRATA_QWEN4_PIN_EFFORT", None)
+            with mock.patch.dict("os.environ", os_env, clear=True):
+                self.assertFalse(D.pin_effort_enabled())
+                source = (DATA / "chat_template.jinja").read_text(encoding="utf-8")
+                self.assertIsNone(D.pinned_template(source))
+
+    def test_pin_effort_keeps_system_header_constant_across_all_tiers(self):
+        from unittest import mock
+        with mock.patch.dict("os.environ", {"STRATA_QWEN4_PIN_EFFORT": "1"}):
+            self.assertTrue(D.pin_effort_enabled())
+            ct = ChatTemplate(DATA / "chat_template.jinja")
+            msgs = [{"role": "system", "content": "Desktop policy."}, {"role": "user", "content": "Click OK."}]
+            rendered = {
+                word: ct.render(copy.deepcopy(msgs), add_generation_prompt=True, **D.effort_kwargs(word))
+                for word in ("none", "off", "low", "medium", "high", "xhigh", "max", "maximum")
+            }
+            expected_prefix = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nDesktop policy.<|im_end|>\n<|im_start|>user\nClick OK.<|im_end|>\n<|im_start|>assistant\n"
+            for word, prompt in rendered.items():
+                with self.subTest(word):
+                    self.assertTrue(prompt.startswith(expected_prefix), f"{word} changed prefix: {prompt!r}")
+                    if word in ("none", "off"):
+                        self.assertTrue(prompt.endswith("<think></think>"))
+                    else:
+                        self.assertTrue(prompt.endswith("<think>"))
+
+    def test_pinned_budget_maps_every_explicit_tier_including_max_and_leaves_omitted_uncapped(self):
+        from unittest import mock
+        from serve.server import Service
+        self.assertEqual(D.pinned_budget(None), 0)
+        self.assertEqual(D.pinned_budget(False), 0)
+        for word in ("none", "off", "minimal", "disabled", "false"):
+            self.assertEqual(D.pinned_budget(word), 0)
+        self.assertEqual(D.pinned_budget("low"), 256)
+        self.assertEqual(D.pinned_budget("medium"), 768)
+        self.assertEqual(D.pinned_budget("high"), 1536)
+        self.assertEqual(D.pinned_budget("xhigh"), 4096)
+        self.assertEqual(D.pinned_budget("max"), 4096)
+        self.assertEqual(D.pinned_budget("maximum"), 4096)
+
+        svc = Service.__new__(Service)
+        svc.family = "qwen4"
+        svc.inkling = False
+        svc.reasoning_budget_tokens = 0
+        svc.reasoning_budget_configured = False
+        svc.shared = {"reasoning_effort": "high"}
+        svc.config_effort = "high"
+
+        with mock.patch.dict("os.environ", {"STRATA_QWEN4_PIN_EFFORT": "1"}):
+            # Unspecified effort filled by with_shared remains uncapped (None), matching stock Qwen4 default.
+            shared_req = svc.with_shared({"messages": [{"role": "user", "content": "hi"}]}, "openai")
+            self.assertTrue(shared_req.get("strata_shared_effort"))
+            self.assertIsNone(svc.reasoning_budget(shared_req))
+
+            # Explicit client efforts resolve to their tier budgets, while explicit reasoning_budget_tokens still wins.
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "low"}), 256)
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "medium"}), 768)
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "high"}), 1536)
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "max"}), 4096)
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "maximum"}), 4096)
+            self.assertIsNone(svc.reasoning_budget({"strata_effort": "off"}))
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "low", "reasoning_budget_tokens": 512}), 512)
+            self.assertIsNone(svc.reasoning_budget({"strata_effort": "high", "reasoning_budget_tokens": 0}))
+
+
 if __name__ == "__main__":
     unittest.main()

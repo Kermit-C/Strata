@@ -71,6 +71,10 @@ class ChatTemplate:
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         template_source = self.source
+        if self._is_qwen4:
+            patched_q4 = _qwen4_dialect.pinned_template(self.source)
+            if patched_q4 is not None:
+                template_source = patched_q4
         self.native_json_schema = False          # NemoChonk: the pack's pinned template, extended to write a response schema into `[MODEL_SETTINGS]` (serve/nemochonk_dialect.py)
         if self._is_nemochonk:
             from serve import nemochonk_dialect as _nd
