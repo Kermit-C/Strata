@@ -13,7 +13,7 @@ ask for them with `"strata_mcp": true` - the web app does; other clients see exa
 Images (optional, when the config has a "vision" entry): OpenAI image_url parts and Anthropic image blocks (base64
 data, http(s) URLs or local file paths) go through `strata-vision` (the model's mmproj file) and reach the engine as
 embeddings (`GENI`).  JPEG/PNG/BMP/GIF go straight in; WebP, TIFF, AVIF, ... (agents like omp send WebP) are
-converted to PNG first with Pillow.
+converted to uncompressed 24-bit BMP first with Pillow.
 A request whose prompt alone does not fit the engine's context is REJECTED with 400, never truncated.  When the prompt
 fits but prompt plus max tokens does not (Claude Code asks for 32000, the Harness for 16384), max tokens is shortened to
 the room left (less CTX_SLACK) and the thinking budget follows it; `--no-fit-max-tokens` / `"fit_max_tokens": false`
@@ -126,6 +126,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     listen_problem,
     reasoning_repeat_coverage,
     rttime_limit_note,
+    write_sve_list,
     write_temporary,
 )
 # Strix Halo Q4 opt-in (STRATA_HALO_Q4=1): enable BCO joint multi-slot prefill when STRATA_COALESCE_PREFILL is unset.
@@ -3403,6 +3404,8 @@ class Vision:
         self.cache_max = self.DEFAULT_CACHE_MAX
         self._raw_to_key: dict[str, str] = {}
         self._key_to_raws: dict[str, set[str]] = {}
+        self._pinned_files: dict[str, int] = {}
+        self._dir_stale = False
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
@@ -3468,6 +3471,7 @@ class Vision:
             raw_to_key, key_to_raws = self._raw_maps()
             raw_to_key.clear()
             key_to_raws.clear()
+            self._dir_stale = True
             return True
         return False
 
@@ -3574,6 +3578,7 @@ class Vision:
             room = reader_room.find((line + chr(10) + chr(10).join(strays) + chr(10) + vision_log_tail(log, since=since)).splitlines())
             raise (VisionNoRoom(message, room) if room else RuntimeError(message))
         self.stopped = False
+        self._dir_stale = False
         # "READY <n_embd> <reader>": the reader that runs (own: Strata's; an older strata-vision says only "READY <n_embd>", or "mtmd" for llama.cpp's).
         # Since 0.2.16 strata-vision has no other reader to fall back on: a GPU reader that does not start is replaced by the CPU reader (_start).
         words = line.split()
@@ -3752,7 +3757,8 @@ class Vision:
 
     @staticmethod
     def normalize(data: bytes, *, force: bool = False) -> bytes:
-        """The formats strata-vision's decoder (stb_image) reads pass through; anything else is converted to PNG.
+        """The formats strata-vision's decoder (stb_image) reads pass through; anything else is converted to
+        uncompressed 24-bit BMP (lossless RGB, avoiding zlib encode/decode overhead on short-lived temp files).
         A JPEG with an EXIF Orientation other than 1 is turned upright first (needs Pillow)."""
         jpeg = data[:3] == b"\xff\xd8\xff"
         if not force and ((jpeg and not Vision._exif_rotated(data)) or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or \
@@ -3779,7 +3785,7 @@ class Vision:
         elif im.mode != "RGB":
             im = im.convert("RGB")
         out = io.BytesIO()
-        im.save(out, format="PNG")
+        im.save(out, format="BMP")
         return out.getvalue()
 
     def _cache_limit(self) -> int:
@@ -3817,11 +3823,45 @@ class Vision:
             if raw_to_key.get(raw_key) == key:
                 raw_to_key.pop(raw_key, None)
 
+    def _pinned_map(self) -> dict[str, int]:
+        return self.__dict__.setdefault("_pinned_files", {})
+
+    def pin_files(self, paths) -> list[str]:
+        """Increment reference counts on `.sve` files so concurrent LRU eviction cannot unlink them while in use."""
+        pinned = [str(p) for p in paths]
+        if not pinned:
+            return []
+        with self.lock:
+            counts = self._pinned_map()
+            for key in pinned:
+                counts[key] = counts.get(key, 0) + 1
+        return pinned
+
+    def unpin_files(self, paths) -> None:
+        """Release previously pinned `.sve` files and trim the cache if it exceeded the limit while pinned."""
+        if not paths:
+            return
+        with self.lock:
+            counts = self._pinned_map()
+            for p in paths:
+                key = str(p)
+                left = counts.get(key, 0) - 1
+                if left > 0:
+                    counts[key] = left
+                else:
+                    counts.pop(key, None)
+            if not self.cache_batches:
+                self._trim_cache()
+
     def _trim_cache(self):
-        """The caller holds self.lock; keep at most `_cache_limit()` images once no batch still needs their paths."""
+        """The caller holds self.lock; keep at most `_cache_limit()` unpinned images once no batch still needs their paths."""
         limit = self._cache_limit()
-        while len(self.cache) > limit:
-            self._evict_key(next(iter(self.cache)))
+        pinned = self._pinned_map()
+        for old in list(self.cache):
+            if len(self.cache) <= limit:
+                break
+            if str(self.cache[old][0]) not in pinned:
+                self._evict_key(old)
 
 
     @contextlib.contextmanager
@@ -3845,6 +3885,66 @@ class Vision:
             yield
 
 
+    def resolve_or_encode_all(self, sources: list, *, on_miss=None, cancel=None,
+                              prehashed: dict[int, str] | None = None) -> list[tuple[Path, int]]:
+        """Single-pass cache resolution + encoding for every image of one request.
+
+        Decodes (`load`) and hashes (`sha256`) each image at most once (zero times when `prehashed` already holds
+        `id(src) -> raw_key` for an immutable `data:` URL that hits `self.cache`).  When all images hit the cache,
+        `on_miss` (e.g. `_vision_up`) is never invoked."""
+        out: list[tuple[Path, int] | None] = [None] * len(sources)
+        misses: list[tuple[int, bytes, str, bytes, str]] = []
+        seen_misses: dict[str, tuple[bytes, bytes, str]] = {}
+        for idx, src in enumerate(sources):
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            is_data_url = isinstance(src, str) and src.startswith("data:")
+            known_raw_key = prehashed.get(id(src)) if (prehashed is not None and is_data_url) else None
+            if known_raw_key is not None:
+                with self.lock:
+                    self._ensure_dir()
+                    hit = self._lookup_raw(known_raw_key)
+                    if hit is not None:
+                        self.cache[hit] = self.cache.pop(hit)
+                        out[idx] = self.cache[hit]
+                        continue
+            raw = src if isinstance(src, bytes) else self.load(src)
+            raw_key = known_raw_key if known_raw_key is not None else hashlib.sha256(raw).hexdigest()[:32]
+            if prehashed is not None and is_data_url:
+                prehashed[id(src)] = raw_key
+            with self.lock:
+                self._ensure_dir()
+                hit = self._lookup_raw(raw_key)
+                if hit is not None:
+                    self.cache[hit] = self.cache.pop(hit)
+                    out[idx] = self.cache[hit]
+                    continue
+            prev_miss = seen_misses.get(raw_key)
+            if prev_miss is not None:
+                misses.append((idx, prev_miss[0], raw_key, prev_miss[1], prev_miss[2]))
+                continue
+            data = self.normalize(raw)
+            key = hashlib.sha256(data).hexdigest()[:32]
+            with self.lock:
+                self._ensure_dir()
+                if key in self.cache:
+                    self._remember_raw(raw_key, key)
+                    self.cache[key] = self.cache.pop(key)
+                    out[idx] = self.cache[key]
+                    continue
+            seen_misses[raw_key] = (raw, data, key)
+            misses.append((idx, raw, raw_key, data, key))
+        if not misses:
+            return out  # type: ignore[return-value]
+        if on_miss is not None:
+            on_miss()
+        for idx, raw, raw_key, data, key in misses:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            keep = [r[0] for r in out if r is not None]
+            out[idx] = self._encode_preloaded(raw, raw_key, data=data, key=key, keep=keep)
+        return out  # type: ignore[return-value]
+
     def encode_all(self, sources: list, cancel=None) -> list[tuple[Path, int]]:
         """encode() for every image of one request: the files of this request's earlier images are never evicted to
         make room for a later one (#1072: with more than cache_max unique images the first was deleted before the
@@ -3861,18 +3961,24 @@ class Vision:
         `keep`: files the caller still needs (never evicted by this call)."""
         raw = source if isinstance(source, bytes) else self.load(source)
         raw_key = hashlib.sha256(raw).hexdigest()[:32]
+        return self._encode_preloaded(raw, raw_key, keep=keep)
+
+    def _encode_preloaded(self, raw: bytes, raw_key: str, *, data: bytes | None = None,
+                          key: str | None = None, keep=()) -> tuple[Path, int]:
         with self.lock:
-            if self._ensure_dir() and self.alive():
+            if (self._ensure_dir() or getattr(self, "_dir_stale", False)) and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
                                             # invisible to it and every picture would fail until the server is restarted
             hit = self._lookup_raw(raw_key)
             if hit is not None:
                 self.cache[hit] = self.cache.pop(hit)                  # most recently used last
                 return self.cache[hit]
-        data = self.normalize(raw)
-        key = hashlib.sha256(data).hexdigest()[:32]
+        if data is None:
+            data = self.normalize(raw)
+        if key is None:
+            key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
-            if self._ensure_dir() and self.alive():
+            if (self._ensure_dir() or getattr(self, "_dir_stale", False)) and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
                                             # invisible to it and every picture would fail until the server is restarted
             if key in self.cache:
@@ -3908,7 +4014,7 @@ class Vision:
             self.warn_if_over_limit(self.cache[key][1])
             if not self.cache_batches:
                 limit = self._cache_limit()
-                held = {str(p) for p in keep} | {str(out)}
+                held = {str(p) for p in keep} | {str(out)} | set(self._pinned_map())
                 for old in list(self.cache):                           # oldest first, but never one still in use
                     if len(self.cache) <= limit:
                         break
@@ -6188,7 +6294,7 @@ class Service:
         finally:
             self.fifo.release()
 
-    def _note_unreadable_tool_images(self, messages, cancel=None, retained=None):
+    def _note_unreadable_tool_images(self, messages, cancel=None, retained=None, prehashed=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
         Clients resend the whole history every turn, so one unreadable tool picture would fail every later request of
@@ -6218,8 +6324,12 @@ class Service:
                                     # Begin retention in FIFO order without holding the encoder lock between phases.
                                     retained.enter_context(self.vision.retain_cache())
                                     retained = None
-                                self._vision_up()         # an elastic encoder is not running until a picture needs it
-                                self.vision.encode(src)
+                                if hasattr(self.vision, "resolve_or_encode_all"):
+                                    self.vision.resolve_or_encode_all(
+                                        [src], on_miss=self._vision_up, cancel=cancel, prehashed=prehashed)
+                                else:
+                                    self._vision_up()         # an elastic encoder is not running until a picture needs it
+                                    self.vision.encode(src)
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
                             Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
@@ -6235,14 +6345,14 @@ class Service:
             self.prompts.forget(ids)
 
 
-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None, image_digests=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
         with contextlib.ExitStack() as retained:
-            return self._prepare(messages, tools, kwargs, max_new, force, req, cancel, retained)
+            return self._prepare(messages, tools, kwargs, max_new, force, req, cancel, retained, image_digests)
 
-    def _prepare(self, messages, tools, kwargs, max_new, force, req, cancel, retained):
+    def _prepare(self, messages, tools, kwargs, max_new, force, req, cancel, retained, image_digests=None):
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
@@ -6265,16 +6375,14 @@ class Service:
                         part["source"] = str(image)
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
-        fetched = self._note_unreadable_tool_images(messages, cancel, retained)
+        req_digests = image_digests if image_digests is not None else {}
+        fetched = self._note_unreadable_tool_images(messages, cancel, retained, prehashed=req_digests)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
-        self.embeddings.path = None
-        self.embeddings.keys = None
+        self.drop_embeddings()
         images = images_of(messages)
         had_images = bool(images)
-        self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
-        self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
         if images and (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False)):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite): in-process engine reads pictures directly (INFO images=1)
             kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else nemochonk_kind if getattr(self, "nemochonk", False) else hy4_kind
@@ -6348,11 +6456,15 @@ class Service:
         with (self._turn(cancel) if images else contextlib.nullcontext()), \
                 (self.vision.batch() if images and hasattr(self.vision, "batch") else contextlib.nullcontext()):
             if images:
-                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
-                    self._vision_up()
                 try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                               else [self.vision.encode(src) for src in images])
+                    if hasattr(self.vision, "resolve_or_encode_all"):
+                        encoded = self.vision.resolve_or_encode_all(
+                            images, on_miss=self._vision_up, cancel=cancel, prehashed=req_digests)
+                    else:
+                        if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                            self._vision_up()
+                        encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                                   else [self.vision.encode(src) for src in images])
                 finally:
                     self.last_image_at = time.time()
                 # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
@@ -6407,16 +6519,31 @@ class Service:
                       f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
                 max_new = max(1, room)          # a shorter completion beats a 400 (the default)
             if images:
-                # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
-                # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
-                # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
-                combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
-                self.embeddings.path = combined             # first, so a half-written one is found as well
+                # The request's images for GENI, written once nothing above refuses the request: one refused after it
+                # (the engine starting, no room) left it in the vision directory for good, one more for every retry of
+                # a 503.  run() deletes it (and unpins referenced `.sve` files); drop_embeddings() if run() never starts.
+                paths = [p for p, _ in encoded]
                 # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
                 # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
                 # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
-                self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
-                write_temporary(combined, [p for p, _ in encoded])
+                self.embeddings.keys = [Path(p).stem[:16] for p in paths]
+                use_sve_list = (str((getattr(self.engine, "info", None) or {}).get("sve_list")) == "1"
+                                and hasattr(self.vision, "pin_files"))
+                if use_sve_list:
+                    manifest_est = 10 + sum(len(os.path.abspath(str(p))) + 1 for p in paths)
+                    combined = combined_embeddings_path(self.vision.dir, manifest_est)
+                    self.embeddings.path = combined
+                    self.embeddings.pinned_paths = self.vision.pin_files(paths)
+                    try:
+                        write_sve_list(combined, paths)
+                    except BaseException:
+                        self.drop_embeddings()
+                        raise
+                else:
+                    combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p in paths))
+                    self.embeddings.path = combined             # first, so a half-written one is found as well
+                    self.embeddings.pinned_paths = None
+                    write_temporary(combined, paths)
         auto_prefix = False
         inkling_shared_ok = str((getattr(self.engine, "info", None) or {}).get("shared_prefix")) == "1"
         if (req is not None and "strata_prefix" not in req and self.inkling and not had_images and
@@ -6584,12 +6711,16 @@ class Service:
         return {"tokens": n}
 
     def drop_embeddings(self) -> None:
-        """Delete the combined image file prepare() wrote when no run() took it over (a run deletes its own as it
-        ends): a request can end before its answer starts - its client gone, anything raised after prepare() - and
-        then nothing else would.  The handler calls this when a request is done."""
+        """Delete the combined image file (or `#SVELIST1` manifest) prepare() wrote when no run() took it over (a run
+        deletes its own as it ends) and release any pinned `.sve` cache files: a request can end before its answer
+        starts - its client gone, anything raised after prepare() - and then nothing else would."""
         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
+        pinned, self.embeddings.pinned_paths = getattr(self.embeddings, "pinned_paths", None), None
+        self.embeddings.keys = None
         if path is not None:
             Path(path).unlink(missing_ok=True)
+        if pinned and self.vision is not None and hasattr(self.vision, "unpin_files"):
+            self.vision.unpin_files(pinned)
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))
 
@@ -6797,6 +6928,7 @@ class Service:
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
+        pinned_paths, self.embeddings.pinned_paths = getattr(self.embeddings, "pinned_paths", None), None
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
         if emb and img_keys:
             sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
@@ -7403,6 +7535,8 @@ class Service:
                 self._terminal_event_locked(request_id, event, finish)
             if emb:
                 Path(emb).unlink(missing_ok=True)
+            if pinned_paths and self.vision is not None and hasattr(self.vision, "unpin_files"):
+                self.vision.unpin_files(pinned_paths)
         if not parser_done:
             for ev in cut(parser.finish(finish)):
                 answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
@@ -9455,10 +9589,12 @@ def make_handler(svc: Service):
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
+            parent_digests = prefix_res.parent_snapshot.image_digests if prefix_res.parent_snapshot is not None else None
+            req_digests = dict(parent_digests) if parent_digests else {}
             try:
                 try:
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                          req=req, cancel=cancel)
+                                                          req=req, cancel=cancel, image_digests=req_digests)
                 except ValueError:
                     if shown is tools:
                         raise
@@ -9466,12 +9602,15 @@ def make_handler(svc: Service):
                     if mapped_prefix is not None:
                         req = {**req, "strata_prefix": dict(mapped_prefix) if mapped_prefix else None}
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                          req=req, cancel=cancel)
+                                                          req=req, cancel=cancel, image_digests=req_digests)
             except ResponsesError:
                 raise
             except ValueError as e:                          # too long for the context, an image without vision
                 raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
                     from None
+            if pending_snapshot is not None and (req_digests or parent_digests):
+                pending_snapshot = responses_api.with_snapshot_image_digests(
+                    pending_snapshot, req_digests, parent_digests)
             if svc.codex_compaction_cache:
                 responses_api.prompt_made(req, shown)
             _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))

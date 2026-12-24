@@ -19515,7 +19515,7 @@ int main(int argc, char** argv) {
             }
 #endif
             // (#5012: experts = every routed (layer, expert) pair, so the Monitor shows "slots / experts" as a share)
-            std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
+            std::printf("INFO logit_bias=1 sve_list=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
@@ -19877,10 +19877,12 @@ int main(int argc, char** argv) {
             }
             return 1;
         };
-        // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
-        // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
-        // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
-        // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
+        // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is either
+        // one or more concatenated strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in
+        // prompt order, or a `#SVELIST1\n` manifest listing one `.sve` file path per line (loaded lazily after
+        // `read_from` is resolved when `img_keys` are supplied); each image's rows go to its run of <|image_pad|>
+        // tokens, whose M-RoPE positions are mtmd's: t = p, h = p + y, w = p + x, and the text after the image
+        // continues at p + max(nx, ny).
         constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
         bool mrope_identity = true;
         std::vector<float> img_rows;
@@ -24345,6 +24347,16 @@ int main(int argc, char** argv) {
                             (long long) max_new, (long long) o.max_context);
                 continue;
             }
+            struct ReqImgMeta {
+                std::string path;
+                int64_t token_pos = 0;
+                int64_t n = 0;
+                int64_t nx = 0;
+                int64_t ny = 0;
+                size_t off = 0;
+            };
+            std::vector<ReqImgMeta> req_img_meta;
+            bool req_img_lazy = false;
             if (geni || !mrope_identity) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
@@ -24362,37 +24374,130 @@ int main(int argc, char** argv) {
                 if (!geni) {
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
                 } else {
-                    struct Img { int64_t n, nx, ny; size_t off; };
-                    std::vector<Img> imgs;
                     img_rows.clear();
                     std::FILE* f = std::fopen(emb_path.c_str(), "rb");
                     if (!f) ve = "cannot open " + emb_path;
-                    while (f && ve.empty()) {
-                        int32_t hdr[5];
-                        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
-                        if (got == 0) break;
-                        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
-                            (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
+                    bool is_sve_list = false;
+                    if (f && ve.empty()) {
+                        char magic[10];
+                        const size_t mgot = std::fread(magic, 1, sizeof magic, f);
+                        if (mgot >= 9 && std::memcmp(magic, "#SVELIST1", 9) == 0 &&
+                            (mgot == 9 || magic[9] == '\n' || magic[9] == '\r')) {
+                            is_sve_list = true;
+                        }
+                        std::rewind(f);
+                    }
+                    auto bad_hdr = [&](const int32_t hdr[5], size_t got) -> bool {
+                        return got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
+                               (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd;
+                    };
+                    if (f && ve.empty() && is_sve_list) {
+                        auto read_line_file = [](std::FILE* fp, std::string& out) -> bool {
+                            out.clear();
+                            int ch = 0;
+                            bool any = false;
+                            while ((ch = std::fgetc(fp)) != EOF) {
+                                any = true;
+                                if (ch == '\n') break;
+                                out.push_back((char) ch);
+                            }
+                            while (!out.empty() && out.back() == '\r') out.pop_back();
+                            return any;
+                        };
+                        std::string line_buf;
+                        if (!read_line_file(f, line_buf) || line_buf != "#SVELIST1") {
                             ve = "bad embeddings file (expected strata-vision records of width " +
                                  std::to_string((long long) g.n_embd) + ")";
-                            break;
                         }
-                        const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
-                        img_rows.resize(off + cnt);
-                        if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
-                        imgs.push_back({hdr[1], hdr[2], hdr[3], off});
+                        std::unordered_map<std::string, std::array<int32_t, 5>> hdr_cache;
+                        while (ve.empty() && read_line_file(f, line_buf)) {
+                            if (line_buf.empty()) continue;
+                            auto it = hdr_cache.find(line_buf);
+                            std::array<int32_t, 5> hdr{};
+                            if (it != hdr_cache.end()) {
+                                hdr = it->second;
+                            } else {
+                                std::FILE* sf = std::fopen(line_buf.c_str(), "rb");
+                                if (!sf) { ve = "cannot open " + line_buf; break; }
+                                const size_t got = std::fread(hdr.data(), sizeof(int32_t), 5, sf);
+                                std::fclose(sf);
+                                if (bad_hdr(hdr.data(), got)) {
+                                    ve = "bad embeddings file (expected strata-vision records of width " +
+                                         std::to_string((long long) g.n_embd) + ")";
+                                    break;
+                                }
+                                hdr_cache.emplace(line_buf, hdr);
+                            }
+                            req_img_meta.push_back({line_buf, 0, hdr[1], hdr[2], hdr[3], 0});
+                        }
+                        std::fclose(f);
+                        f = nullptr;
+                        if (ve.empty()) {
+                            if (req_img_keys.size() == req_img_meta.size()) {
+                                req_img_lazy = true;
+                            } else {
+                                // Legacy caller without img_keys: read float bodies eagerly so FNV1a hashes them.
+                                std::unordered_map<std::string, size_t> loaded_off;
+                                size_t total_floats = 0;
+                                for (const ReqImgMeta& im : req_img_meta) {
+                                    if (im.n > n) {
+                                        ve = "image rows exceed prompt length";
+                                        break;
+                                    }
+                                    if (loaded_off.emplace(im.path, 0).second)
+                                        total_floats += (size_t) im.n * (size_t) g.n_embd;
+                                }
+                                loaded_off.clear();
+                                if (ve.empty()) img_rows.reserve(total_floats);
+                                for (ReqImgMeta& im : req_img_meta) {
+                                    if (!ve.empty()) break;
+                                    const auto it = loaded_off.find(im.path);
+                                    if (it != loaded_off.end()) { im.off = it->second; continue; }
+                                    std::FILE* sf = std::fopen(im.path.c_str(), "rb");
+                                    if (!sf) { ve = "cannot open " + im.path; break; }
+                                    if (std::fseek(sf, (long) (5 * sizeof(int32_t)), SEEK_SET) != 0) {
+                                        std::fclose(sf);
+                                        ve = "short embeddings file";
+                                        break;
+                                    }
+                                    const size_t off = img_rows.size(), cnt = (size_t) im.n * (size_t) g.n_embd;
+                                    img_rows.resize(off + cnt);
+                                    const size_t got = std::fread(img_rows.data() + off, sizeof(float), cnt, sf);
+                                    std::fclose(sf);
+                                    if (got != cnt) { ve = "short embeddings file"; break; }
+                                    im.off = off;
+                                    loaded_off.emplace(im.path, off);
+                                }
+                            }
+                        }
+                    } else {
+                        while (f && ve.empty()) {
+                            int32_t hdr[5];
+                            const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
+                            if (got == 0) break;
+                            if (bad_hdr(hdr, got)) {
+                                ve = "bad embeddings file (expected strata-vision records of width " +
+                                     std::to_string((long long) g.n_embd) + ")";
+                                break;
+                            }
+                            const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
+                            img_rows.resize(off + cnt);
+                            if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
+                            req_img_meta.push_back({"", 0, hdr[1], hdr[2], hdr[3], off});
+                        }
+                        if (f) std::fclose(f);
                     }
-                    if (f) std::fclose(f);
                     int64_t p = 0, i = 0;
                     size_t k = 0;
                     while (ve.empty() && i < n) {
                         if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
-                        if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
-                        const Img& im = imgs[k++];
+                        if (k >= req_img_meta.size()) { ve = "the prompt has more images than the embeddings file"; break; }
+                        ReqImgMeta& im = req_img_meta[k++];
+                        im.token_pos = i;
                         {   // what the conversation cache compares: a picture is its grid and its embeddings
                             const int64_t grid[3] = {im.n, im.nx, im.ny};
                             uint64_t h = fnv1a(grid, sizeof grid);
-                            if (req_img_keys.size() == imgs.size())   // #2228: the server's key for picture k
+                            if (req_img_keys.size() == req_img_meta.size())   // #2228: the server's key for picture k
                                 h = fnv1a(&req_img_keys[k - 1], sizeof(uint64_t), h);
                             else
                                 h = fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
@@ -24405,12 +24510,13 @@ int main(int argc, char** argv) {
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
                             const int64_t y = j / im.nx, x = j % im.nx;
                             put(i + j, p, p + y, p + x);
-                            row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
+                            if (!req_img_lazy)
+                                row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
                         }
                         i += im.n;
                         p += std::max(im.nx, im.ny);
                     }
-                    if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
+                    if (ve.empty() && k != req_img_meta.size()) ve = "the embeddings file has more images than the prompt";
                     if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
@@ -25929,6 +26035,58 @@ int main(int argc, char** argv) {
             }
 #endif
             const int64_t read_from = reread_to > 0 ? 0 : resume;
+            if (req_img_lazy) {
+                // Stage 2 (#SVELIST1): read float bodies only for images overlapping [read_from, n).
+                std::unordered_map<std::string, size_t> loaded_off;
+                size_t total_floats = 0;
+                for (const ReqImgMeta& im : req_img_meta) {
+                    if (im.token_pos + im.n <= read_from) continue;
+                    if (loaded_off.emplace(im.path, 0).second)
+                        total_floats += (size_t) im.n * (size_t) g.n_embd;
+                }
+                loaded_off.clear();
+                img_rows.clear();
+                img_rows.reserve(total_floats);
+                std::string le;
+                size_t n_loaded = 0;
+                for (ReqImgMeta& im : req_img_meta) {
+                    if (im.token_pos + im.n <= read_from) continue;
+                    const auto it = loaded_off.find(im.path);
+                    if (it != loaded_off.end()) {
+                        im.off = it->second;
+                        continue;
+                    }
+                    std::FILE* sf = std::fopen(im.path.c_str(), "rb");
+                    if (!sf) { le = "cannot open " + im.path; break; }
+                    if (std::fseek(sf, (long) (5 * sizeof(int32_t)), SEEK_SET) != 0) {
+                        std::fclose(sf);
+                        le = "short embeddings file";
+                        break;
+                    }
+                    const size_t off = img_rows.size(), cnt = (size_t) im.n * (size_t) g.n_embd;
+                    img_rows.resize(off + cnt);
+                    const size_t got = std::fread(img_rows.data() + off, sizeof(float), cnt, sf);
+                    std::fclose(sf);
+                    if (got != cnt) { le = "short embeddings file"; break; }
+                    im.off = off;
+                    loaded_off.emplace(im.path, off);
+                    ++n_loaded;
+                }
+                if (!le.empty()) {
+                    img_rows.clear();
+                    release_main_shared_kv();
+                    std::printf("ERR %s\n", le.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                for (const ReqImgMeta& im : req_img_meta) {
+                    if (im.token_pos + im.n <= read_from) continue;
+                    for (int64_t j = 0; j < im.n; ++j)
+                        row_ptr[(size_t) (im.token_pos + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
+                }
+                sp.embd_rows = row_ptr.data();
+                tr("lazy images loaded", (long long) n_loaded, (long long) req_img_meta.size());
+            }
             // STRATA_MTP_ROOM_MIN: opened here, once the reused prefix is known - the threshold counts the tokens this
             // request reads (an agent turn on a long conversation reads a few hundred and gains nothing from the room).
             // Before `lend()` below, so a relayout re-carves with the room (its slots are the drafter's own bytes).

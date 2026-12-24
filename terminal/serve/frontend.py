@@ -460,6 +460,10 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
     if isinstance(v, str):
         return _mark(v, tags)
     if isinstance(v, dict):
+        if v.get("type") == "image" and "source" in v:
+            # Image payload/URLs are never rendered by chat templates; skipping `source` avoids
+            # scanning megabytes of base64 image data and never mutates image references.
+            return {k: (x if k == "source" else _mark_deep(x, tags)) for k, x in v.items()}
         return {k: _mark_deep(x, tags) for k, x in v.items()}
     if isinstance(v, list):
         return [_mark_deep(x, tags) for x in v]
@@ -470,6 +474,8 @@ def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
     if isinstance(v, str):
         return any(tag in v for tag in tags)
     if isinstance(v, dict):
+        if v.get("type") == "image" and "source" in v:
+            return any(_has_tag(x, tags) for k, x in v.items() if k != "source")
         return any(_has_tag(x, tags) for x in v.values())
     if isinstance(v, list):
         return any(_has_tag(x, tags) for x in v)

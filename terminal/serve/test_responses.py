@@ -2167,6 +2167,106 @@ class ResponsesPrefixStore(Server):
         store.clear()
         self.assertEqual(store.total_bytes, 0)
 
+    def test_prefix_snapshot_skips_redecoding_frozen_images_across_delta_turns(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from serve import server
+
+        # Replace FakeVision with a real Vision instance backed by an in-memory ENC pipe.
+        v = server.Vision.__new__(server.Vision)
+        v.dir, v.lock, v.cache, v.cache_batches = self._vision_dir, threading.RLock(), {}, 0
+        v.cache_max = 64
+        v.stopped = False
+        v.elastic = False
+        enc_calls = []
+
+        class Pipe:
+            def __init__(self):
+                self.ans = ""
+
+            def write(self, line):
+                _, image, out = line.split()
+                enc_calls.append(image)
+                (v.dir / out).write_bytes(b"sve")
+                self.ans = "OK 4 2 2 0\n"
+
+            def flush(self):
+                pass
+
+            def readline(self):
+                return self.ans
+
+        pipe = Pipe()
+        v.proc = SimpleNamespace(stdin=pipe, stdout=pipe, poll=lambda: None)
+        self.svc.vision = v
+        self.engine.info = {"sve_list": 1}
+
+        def png_data_url(tag: int) -> str:
+            raw = b"\x89PNG\r\n\x1a\n" + tag.to_bytes(4, "big")
+            return f"data:image/png;base64,{base64.b64encode(raw).decode('ascii')}"
+
+        f0, f1, f2 = png_data_url(0), png_data_url(1), png_data_url(2)
+        live1, live2, live3 = png_data_url(10), png_data_url(11), png_data_url(12)
+
+        load_calls = []
+        real_load = server.Vision.load
+
+        def spy_load(src):
+            load_calls.append(src)
+            return real_load(src)
+
+        with mock.patch.object(v, "load", side_effect=spy_load):
+            # Turn 1: freeze 3 L2 images + 1 trailing LIVE image.
+            code, r1 = self.post({
+                "model": "m",
+                "instructions": "Sys",
+                "store": True,
+                "strata_prefix": {"input_items": 2},
+                "input": [
+                    {"role": "user", "content": [{"type": "input_text", "text": "L2-A"},
+                                                 {"type": "input_image", "image_url": f0},
+                                                 {"type": "input_image", "image_url": f1}]},
+                    {"role": "user", "content": [{"type": "input_text", "text": "L2-B"},
+                                                 {"type": "input_image", "image_url": f2}]},
+                    {"role": "user", "content": [{"type": "input_text", "text": "LIVE-1"},
+                                                 {"type": "input_image", "image_url": live1}]},
+                ],
+            })
+            self.assertEqual((code, r1["store"]), (200, True))
+            self.assertEqual(len(load_calls), 4)
+            self.assertEqual(len(enc_calls), 4)
+
+            # Turn 2: delta with previous_response_id + 1 new LIVE image -> 0 loads for the 3 frozen images!
+            load_calls.clear()
+            code, r2 = self.post({
+                "model": "m",
+                "store": True,
+                "previous_response_id": r1["id"],
+                "strata_prefix": {"input_items": 0},
+                "input": [
+                    {"role": "user", "content": [{"type": "input_text", "text": "LIVE-2"},
+                                                 {"type": "input_image", "image_url": live2}]},
+                ],
+            })
+            self.assertEqual((code, r2["store"]), (200, True))
+            self.assertEqual(load_calls, [live2], "frozen parent images must not be base64-decoded again")
+            self.assertEqual(len(enc_calls), 5)
+
+            # Turn 3: chain from Turn 2, still 0 loads for the 3 frozen images.
+            load_calls.clear()
+            code, r3 = self.post({
+                "model": "m",
+                "store": False,
+                "previous_response_id": r2["id"],
+                "input": [
+                    {"role": "user", "content": [{"type": "input_text", "text": "LIVE-3"},
+                                                 {"type": "input_image", "image_url": live3}]},
+                ],
+            })
+            self.assertEqual(code, 200)
+            self.assertEqual(load_calls, [live3])
+            self.assertEqual(len(enc_calls), 6)
+
 
 if __name__ == "__main__":
     unittest.main()

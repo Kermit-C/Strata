@@ -410,5 +410,219 @@ class VisionCacheDefaultsAndFastPath(unittest.TestCase):
                 self.assertEqual(v._raw_to_key, {})
 
 
+class VisionPerfOptimizations(unittest.TestCase):
+    @contextlib.contextmanager
+    def service(self, *, sve_list=1, cache_max=64):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            v = server.Vision.__new__(server.Vision)
+            v.dir, v.lock, v.cache, v.cache_batches = root, threading.RLock(), {}, 0
+            v.cache_max = cache_max
+            v.stopped = False
+            v.elastic = False
+            pipe = EncoderPipe(root)
+            v.proc = SimpleNamespace(stdin=pipe, stdout=pipe, poll=lambda: None)
+            tok = server.ByteTokenizer()
+            eng = server.MockEngine(tok, "ok", max_context=131072)
+            if sve_list is not None:
+                eng.info = {"sve_list": sve_list}
+            svc = server.Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v)
+            try:
+                yield svc, v, pipe
+            finally:
+                svc.drop_embeddings()
+
+    def test_webp_normalizes_to_lossless_24bit_bmp_and_skips_second_normalize(self):
+        try:
+            import io
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow is not installed")
+        src_img = Image.new("RGB", (32, 24))
+        for y in range(24):
+            for x in range(32):
+                src_img.putpixel((x, y), ((x * 7) % 256, (y * 11) % 256, ((x + y) * 5) % 256))
+        buf = io.BytesIO()
+        src_img.save(buf, format="WEBP", lossless=True)
+        raw_webp = buf.getvalue()
+        self.assertEqual(raw_webp[:4], b"RIFF")
+
+        bmp_bytes = server.Vision.normalize(raw_webp)
+        self.assertEqual(bmp_bytes[:2], b"BM")
+        # 24-bit uncompressed RGB DIB header: biBitCount == 24, biCompression == 0 (BI_RGB).
+        self.assertEqual(int.from_bytes(bmp_bytes[28:30], "little"), 24)
+        self.assertEqual(int.from_bytes(bmp_bytes[30:34], "little"), 0)
+        decoded = Image.open(io.BytesIO(bmp_bytes))
+        self.assertEqual(decoded.size, src_img.size)
+        self.assertEqual(decoded.mode, "RGB")
+        self.assertEqual(decoded.tobytes(), src_img.tobytes())
+
+        # RGBA WebP flattens transparency onto white and also outputs 24-bit BMP.
+        rgba = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
+        rgba.putpixel((0, 0), (10, 20, 30, 255))
+        abuf = io.BytesIO()
+        rgba.save(abuf, format="WEBP", lossless=True)
+        abmp = server.Vision.normalize(abuf.getvalue())
+        self.assertEqual(abmp[:2], b"BM")
+        adec = Image.open(io.BytesIO(abmp))
+        self.assertEqual(adec.getpixel((0, 0)), (10, 20, 30))
+        self.assertEqual(adec.getpixel((1, 1)), (255, 255, 255))
+
+        # Second encode hits _raw_to_key and skips normalize() completely.
+        with self.service(sve_list=1) as (svc, v, pipe):
+            real_norm = server.Vision.normalize
+            calls = []
+
+            def spy_norm(data, *, force=False):
+                calls.append(len(data))
+                return real_norm(data, force=force)
+
+            with mock.patch.object(v, "normalize", side_effect=spy_norm):
+                first = v.encode(raw_webp)
+                second = v.encode(raw_webp)
+                self.assertEqual(first, second)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(pipe.calls, 1)
+
+    def test_sve_list_manifest_and_legacy_engine_fallback(self):
+        for flag in (1, "1"):
+            with self.subTest(sve_list=flag), self.service(sve_list=flag) as (svc, v, pipe):
+                with mock.patch.object(server.Vision, "load", side_effect=lambda src: picture(int(src))), \
+                        mock.patch.object(server, "write_temporary",
+                                          side_effect=AssertionError("write_temporary must not run with sve_list=1")):
+                    msgs = [{"role": "user", "content": [{"type": "image", "source": "0"},
+                                                         {"type": "image", "source": "1"}]}]
+                    svc.prepare(msgs, None, {"enable_thinking": False})
+                    manifest = svc.embeddings.path
+                    self.assertIsNotNone(manifest)
+                    lines = manifest.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(lines[0], "#SVELIST1")
+                    self.assertEqual(len(lines), 3)
+                    self.assertEqual([Path(x).read_bytes() for x in lines[1:]],
+                                     [record(picture(0)), record(picture(1))])
+                    self.assertEqual(svc.embeddings.keys, [Path(x).stem[:16] for x in lines[1:]])
+                    svc.drop_embeddings()
+                    self.assertFalse(manifest.exists())
+
+        # Older engine without sve_list=1 falls back to single-file write_temporary concatenation.
+        with self.service(sve_list=None) as (svc, v, pipe):
+            with mock.patch.object(server.Vision, "load", side_effect=lambda src: picture(int(src))):
+                msgs = [{"role": "user", "content": [{"type": "image", "source": "0"},
+                                                     {"type": "image", "source": "1"}]}]
+                svc.prepare(msgs, None, {"enable_thinking": False})
+                combined = svc.embeddings.path
+                self.assertEqual(combined.read_bytes(), record(picture(0)) + record(picture(1)))
+                self.assertIsNone(getattr(svc.embeddings, "pinned_paths", None))
+                svc.drop_embeddings()
+
+    def test_pinned_sve_files_survive_concurrent_lru_eviction_and_reclaim_on_release(self):
+        # 1) Release via run() completion / generator close.
+        with self.service(sve_list=1, cache_max=4) as (svc, v, pipe):
+            with mock.patch.object(server.Vision, "load", side_effect=lambda src: picture(int(src))):
+                msgs = [{"role": "user", "content": [{"type": "image", "source": "0"},
+                                                     {"type": "image", "source": "1"}]}]
+                ids, thinking, max_new = svc.prepare(msgs, None, {"enable_thinking": False})
+                manifest = svc.embeddings.path
+                pinned = [Path(x) for x in manifest.read_text(encoding="utf-8").splitlines()[1:]]
+                # Push 10 more unique images (> cache_max=4) while request is prepared but not finished.
+                for i in range(2, 12):
+                    v.encode(str(i))
+                for p in pinned:
+                    self.assertTrue(p.exists(), f"pinned cache file {p} was evicted prematurely")
+                # Even when all entries in cache exceed limit and some are pinned, _trim_cache must not spin.
+                with v.lock:
+                    v._trim_cache()
+                self.assertEqual(len(v.cache), 4)
+                for p in pinned:
+                    self.assertTrue(p.exists())
+                # Start run(), verify manifest & pinned files remain alive while generating, then close().
+                gen = svc.run(ids, thinking, None, max_new, {}, threading.Event())
+                next(gen)
+                self.assertTrue(manifest.exists())
+                for p in pinned:
+                    self.assertTrue(p.exists())
+                gen.close()
+                self.assertFalse(manifest.exists())
+                self.assertEqual(v._pinned_files, {})
+                self.assertLessEqual(len(v.cache), 4)
+
+        # 2) Release via drop_embeddings() (when run() never starts) and when write_sve_list raises.
+        with self.service(sve_list=1, cache_max=2) as (svc, v, pipe):
+            with mock.patch.object(server.Vision, "load", side_effect=lambda src: picture(int(src))):
+                msgs = [{"role": "user", "content": [{"type": "image", "source": str(i)} for i in range(4)]}]
+                svc.prepare(msgs, None, {"enable_thinking": False})
+                # All 4 images stay pinned (even though cache_max=2) until drop_embeddings().
+                self.assertEqual(len(v.cache), 4)
+                manifest = svc.embeddings.path
+                pinned = [Path(x) for x in manifest.read_text(encoding="utf-8").splitlines()[1:]]
+                self.assertTrue(all(p.exists() for p in pinned))
+                svc.drop_embeddings()
+                self.assertFalse(manifest.exists())
+                self.assertEqual(v._pinned_files, {})
+                self.assertEqual(len(v.cache), 2)
+
+                with mock.patch.object(server, "write_sve_list", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        svc.prepare(msgs, None, {"enable_thinking": False})
+                self.assertEqual(v._pinned_files, {})
+                self.assertLessEqual(len(v.cache), 2)
+
+    def test_resolve_or_encode_all_single_pass_and_tool_image_dedup(self):
+        import base64
+        with self.service(sve_list=1, cache_max=64) as (svc, v, pipe):
+            imgs = [f"data:image/png;base64,{base64.b64encode(picture(i)).decode('ascii')}" for i in range(4)]
+            # Warm cache with images 0..2.
+            for src in imgs[:3]:
+                v.encode(src)
+            self.assertEqual(pipe.calls, 3)
+
+            # All-hit batch: 1 load + 1 sha256 per image, 0 _vision_up(), 0 normalize().
+            load_calls = []
+            real_load = server.Vision.load
+            vision_up_calls = []
+
+            def spy_load(src):
+                load_calls.append(src)
+                return real_load(src)
+
+            with mock.patch.object(v, "load", side_effect=spy_load), \
+                    mock.patch.object(v, "normalize", side_effect=AssertionError("normalize must not run on hit")), \
+                    mock.patch.object(svc, "_vision_up", side_effect=lambda: vision_up_calls.append(1)):
+                msgs = [{"role": "user", "content": [{"type": "image", "source": s} for s in imgs[:3]]}]
+                svc.prepare(msgs, None, {"enable_thinking": False})
+                svc.drop_embeddings()
+            self.assertEqual(len(load_calls), 3)
+            self.assertEqual(vision_up_calls, [])
+            self.assertEqual(pipe.calls, 3)
+
+            # Partial miss with duplicate new image [cached0, new3, new3]: 1 load per slot, 1 _vision_up, 1 ENC.
+            load_calls.clear()
+            norm_calls = []
+            real_norm = server.Vision.normalize
+            with mock.patch.object(v, "load", side_effect=spy_load), \
+                    mock.patch.object(v, "normalize", side_effect=lambda d, *, force=False: (norm_calls.append(1), real_norm(d, force=force))[1]), \
+                    mock.patch.object(svc, "_vision_up", side_effect=lambda: vision_up_calls.append(1)):
+                msgs = [{"role": "user", "content": [{"type": "image", "source": imgs[0]},
+                                                     {"type": "image", "source": imgs[3]},
+                                                     {"type": "image", "source": imgs[3]}]}]
+                svc.prepare(msgs, None, {"enable_thinking": False})
+                svc.drop_embeddings()
+            self.assertEqual(len(load_calls), 3)
+            self.assertEqual(len(norm_calls), 1)
+            self.assertEqual(len(vision_up_calls), 1)
+            self.assertEqual(pipe.calls, 4)
+
+            # Tool image preflight + prepare(): cached tool data: URL decodes only once and never calls _vision_up().
+            load_calls.clear()
+            vision_up_calls.clear()
+            with mock.patch.object(v, "load", side_effect=spy_load), \
+                    mock.patch.object(svc, "_vision_up", side_effect=lambda: vision_up_calls.append(1)):
+                msgs = [{"role": "tool", "tool_call_id": "zoom", "content": [{"type": "image", "source": imgs[0]}]}]
+                svc.prepare(msgs, None, {"enable_thinking": False})
+                svc.drop_embeddings()
+            self.assertEqual(len(load_calls), 1)
+            self.assertEqual(vision_up_calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

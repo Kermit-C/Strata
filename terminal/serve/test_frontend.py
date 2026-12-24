@@ -349,3 +349,17 @@ class EmptyConversation(unittest.TestCase):
         with self.assertRaises(ValueError):
             require_messages(openai_to_messages({})[0])
         require_messages(openai_to_messages({"messages": [{"role": "user", "content": "hi"}]})[0])
+
+    def test_mark_think_literals_skips_image_source_payloads(self):
+        from serve.frontend import mark_think_literals
+        img = {"type": "image", "source": "data:image/webp;base64,AAA<think>BBB"}
+        msgs = [{"role": "user", "content": [{"type": "text", "text": "hello"}, img]}]
+        marked, _, changed = mark_think_literals(msgs, None)
+        self.assertFalse(changed)
+        self.assertIs(marked, msgs)
+        # When text triggers marking, image source is still preserved untouched.
+        msgs2 = [{"role": "user", "content": [{"type": "text", "text": "literal <think> here"}, img]}]
+        marked2, _, changed2 = mark_think_literals(msgs2, None)
+        self.assertTrue(changed2)
+        self.assertEqual(marked2[0]["content"][1]["source"], img["source"])
+        self.assertNotIn("<think>", marked2[0]["content"][0]["text"])

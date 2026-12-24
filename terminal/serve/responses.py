@@ -27,7 +27,7 @@ from __future__ import annotations
 import base64
 import collections
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import json
 import os
 import re
@@ -750,6 +750,54 @@ class PrefixSnapshot:
     tools: tuple[dict, ...]
     frozen_items: tuple[dict, ...]
     created_at: float
+    image_digests: dict[int, str] = field(default_factory=dict, compare=False, repr=False)
+
+
+def collect_snapshot_image_digests(
+    frozen_items: tuple[dict, ...],
+    digests: dict[int, str] | None,
+    parent_digests: dict[int, str] | None = None,
+) -> dict[int, str]:
+    """Return `{id(data_url_str): raw_key}` restricted to `data:` image URLs strongly held by `frozen_items`."""
+    out: dict[int, str] = {}
+    if not digests and not parent_digests:
+        return out
+    for item in frozen_items:
+        if not isinstance(item, dict):
+            continue
+        for field_name in ("content", "output"):
+            parts = item.get(field_name)
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if not isinstance(part, dict) or part.get("type") not in ("input_image", "image_url"):
+                    continue
+                url = part.get("image_url")
+                if isinstance(url, dict):
+                    url = url.get("url")
+                if not isinstance(url, str) or not url.startswith("data:"):
+                    continue
+                uid = id(url)
+                key = digests.get(uid) if digests else None
+                if key is None and parent_digests:
+                    key = parent_digests.get(uid)
+                if key is not None:
+                    out[uid] = key
+    return out
+
+
+def with_snapshot_image_digests(
+    snapshot: PrefixSnapshot | None,
+    digests: dict[int, str] | None,
+    parent_digests: dict[int, str] | None = None,
+) -> PrefixSnapshot | None:
+    """Return a copy of `snapshot` carrying resolved `data:` image digests for its frozen items."""
+    if snapshot is None:
+        return None
+    kept = collect_snapshot_image_digests(snapshot.frozen_items, digests, parent_digests)
+    if not kept:
+        return snapshot
+    return replace(snapshot, image_digests=kept)
 
 
 @dataclass(frozen=True)

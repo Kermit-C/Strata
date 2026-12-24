@@ -71,6 +71,15 @@ def write_temporary(path: Path, parts: list) -> None:
             f.write(Path(part).read_bytes())
 
 
+def write_sve_list(path: Path, parts: list) -> None:
+    """Write a `#SVELIST1` manifest listing `.sve` paths (one per line) so an engine advertising `sve_list=1` can
+    read headers first and lazily load float bodies only for images past `read_from`."""
+    payload = ("#SVELIST1\n" + "".join(f"{os.path.abspath(str(part))}\n" for part in parts)).encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0) | getattr(os, "O_SHORT_LIVED", 0)
+    with os.fdopen(os.open(path, flags, 0o600), "wb") as f:
+        f.write(payload)
+
+
 # #458: the trailing effort turn ("effort_position": "end"); low is the template's own sentence, medium (which the
 # template says nothing for: no xhigh sentence is medium there) says it, since the xhigh one stays at the top
 EFFORT_TURN = "<|im_start|>system\n{}<|im_end|>\n"

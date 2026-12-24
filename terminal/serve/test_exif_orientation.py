@@ -23,10 +23,10 @@ def jpeg(size, orientation=None) -> bytes:
 
 @unittest.skipIf(Image is None, "Pillow is not installed")
 class ExifOrientation(unittest.TestCase):
-    def test_a_turned_jpeg_comes_out_upright_as_a_png(self):
+    def test_a_turned_jpeg_comes_out_upright_as_a_bmp(self):
         for tag in (6, 8):
             out = Vision.normalize(jpeg((40, 20), tag))
-            self.assertEqual(out[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(out[:2], b"BM")
             self.assertEqual(Image.open(io.BytesIO(out)).size, (20, 40))
 
     def test_a_jpeg_without_the_tag_or_with_tag_1_passes_through_unchanged(self):
@@ -71,11 +71,13 @@ class DecoderAllowlist(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     Vision.normalize(self.sample(fmt))
 
-    def test_the_documented_formats_still_become_a_png(self):
+    def test_the_documented_formats_still_normalize_cleanly(self):
         for fmt, kw in (("WEBP", {}), ("TIFF", {}), ("GIF", {}), ("PNG", {})):
             with self.subTest(fmt):
                 data = self.sample(fmt, **kw)
                 out = Vision.normalize(data)
+                if fmt in ("WEBP", "TIFF"):
+                    self.assertEqual(out[:2], b"BM")
                 self.assertEqual(Image.open(io.BytesIO(out)).size, (16, 8))
 
     def test_a_phone_mpo_file_is_still_read_and_turned(self):
