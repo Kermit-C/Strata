@@ -105,46 +105,77 @@ class Parser(unittest.TestCase):
 class PinnedEffort(unittest.TestCase):
     def test_default_off_leaves_template_and_golden_unchanged(self):
         from unittest import mock
-        with mock.patch.dict("os.environ", {}, clear=False):
-            os_env = dict(__import__("os").environ)
-            os_env.pop("STRATA_QWEN4_PIN_EFFORT", None)
-            with mock.patch.dict("os.environ", os_env, clear=True):
+        source = (DATA / "chat_template.jinja").read_text(encoding="utf-8")
+        os_env = dict(__import__("os").environ)
+        os_env.pop("STRATA_QWEN4_PIN_EFFORT", None)
+        os_env.pop("STRATA_QWEN4_PIN_BUDGETS", None)
+        with mock.patch.dict("os.environ", os_env, clear=True):
+            self.assertIsNone(D.pinned_effort_level())
+            self.assertFalse(D.pin_effort_enabled())
+            self.assertIsNone(D.pinned_template(source))
+        for val in ("", "0", "false", "no", "off", " OFF "):
+            with self.subTest(val), mock.patch.dict("os.environ", {"STRATA_QWEN4_PIN_EFFORT": val}):
+                self.assertIsNone(D.pinned_effort_level())
                 self.assertFalse(D.pin_effort_enabled())
-                source = (DATA / "chat_template.jinja").read_text(encoding="utf-8")
                 self.assertIsNone(D.pinned_template(source))
 
-    def test_pin_effort_keeps_system_header_constant_across_all_tiers(self):
+    def test_pin_effort_header_level_configurable_and_validated(self):
         from unittest import mock
-        with mock.patch.dict("os.environ", {"STRATA_QWEN4_PIN_EFFORT": "1"}):
-            self.assertTrue(D.pin_effort_enabled())
-            ct = ChatTemplate(DATA / "chat_template.jinja")
-            msgs = [{"role": "system", "content": "Desktop policy."}, {"role": "user", "content": "Click OK."}]
-            rendered = {
-                word: ct.render(copy.deepcopy(msgs), add_generation_prompt=True, **D.effort_kwargs(word))
-                for word in ("none", "off", "low", "medium", "high", "xhigh", "max", "maximum")
-            }
-            expected_prefix = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nDesktop policy.<|im_end|>\n<|im_start|>user\nClick OK.<|im_end|>\n<|im_start|>assistant\n"
-            for word, prompt in rendered.items():
-                with self.subTest(word):
-                    self.assertTrue(prompt.startswith(expected_prefix), f"{word} changed prefix: {prompt!r}")
-                    if word in ("none", "off"):
-                        self.assertTrue(prompt.endswith("<think></think>"))
-                    else:
-                        self.assertTrue(prompt.endswith("<think>"))
+        msgs = [{"role": "system", "content": "Desktop policy."}, {"role": "user", "content": "Click OK."}]
+        cases = [
+            ("1", "high"),
+            ("true", "high"),
+            ("high", "high"),
+            ("medium", "high"),
+            ("low", "low"),
+            ("xhigh", "xhigh"),
+            ("max", "xhigh"),
+            ("maximum", "xhigh"),
+        ]
+        for env_val, expected_level in cases:
+            with self.subTest(env_val=env_val, expected=expected_level):
+                with mock.patch.dict("os.environ", {"STRATA_QWEN4_PIN_EFFORT": env_val}):
+                    self.assertEqual(D.pinned_effort_level(), expected_level)
+                    self.assertTrue(D.pin_effort_enabled())
+                    ct = ChatTemplate(DATA / "chat_template.jinja")
+                    expected_prefix = (
+                        f"<|im_start|>system\nReasoning effort is set to {expected_level}.<|im_end|>\n"
+                        "<|im_start|>system\nDesktop policy.<|im_end|>\n"
+                        "<|im_start|>user\nClick OK.<|im_end|>\n"
+                        "<|im_start|>assistant\n"
+                    )
+                    for word in ("none", "off", "low", "medium", "high", "xhigh", "max", "maximum"):
+                        prompt = ct.render(copy.deepcopy(msgs), add_generation_prompt=True, **D.effort_kwargs(word))
+                        self.assertTrue(prompt.startswith(expected_prefix), f"{env_val}/{word} changed prefix: {prompt!r}")
+                        if word in ("none", "off"):
+                            self.assertTrue(prompt.endswith("<think></think>"))
+                        else:
+                            self.assertTrue(prompt.endswith("<think>"))
 
-    def test_pinned_budget_maps_every_explicit_tier_including_max_and_leaves_omitted_uncapped(self):
+        with mock.patch.dict("os.environ", {"STRATA_QWEN4_PIN_EFFORT": "bogus"}):
+            with self.assertRaises(ValueError):
+                D.pinned_effort_level()
+            with self.assertRaises(ValueError):
+                D.pin_effort_enabled()
+
+    def test_pinned_budget_defaults_env_overrides_and_validation(self):
         from unittest import mock
         from serve.server import Service
-        self.assertEqual(D.pinned_budget(None), 0)
-        self.assertEqual(D.pinned_budget(False), 0)
-        for word in ("none", "off", "minimal", "disabled", "false"):
-            self.assertEqual(D.pinned_budget(word), 0)
-        self.assertEqual(D.pinned_budget("low"), 256)
-        self.assertEqual(D.pinned_budget("medium"), 768)
-        self.assertEqual(D.pinned_budget("high"), 1536)
-        self.assertEqual(D.pinned_budget("xhigh"), 4096)
-        self.assertEqual(D.pinned_budget("max"), 4096)
-        self.assertEqual(D.pinned_budget("maximum"), 4096)
+        os_env = dict(__import__("os").environ)
+        os_env.pop("STRATA_QWEN4_PIN_EFFORT", None)
+        os_env.pop("STRATA_QWEN4_PIN_BUDGETS", None)
+
+        with mock.patch.dict("os.environ", os_env, clear=True):
+            self.assertEqual(D.pinned_budget(None), 0)
+            self.assertEqual(D.pinned_budget(False), 0)
+            for word in ("none", "off", "minimal", "disabled", "false"):
+                self.assertEqual(D.pinned_budget(word), 0)
+            self.assertEqual(D.pinned_budget("low"), 256)
+            self.assertEqual(D.pinned_budget("medium"), 768)
+            self.assertEqual(D.pinned_budget("high"), 1536)
+            self.assertEqual(D.pinned_budget("xhigh"), 4096)
+            self.assertEqual(D.pinned_budget("max"), 4096)
+            self.assertEqual(D.pinned_budget("maximum"), 4096)
 
         svc = Service.__new__(Service)
         svc.family = "qwen4"
@@ -154,7 +185,7 @@ class PinnedEffort(unittest.TestCase):
         svc.shared = {"reasoning_effort": "high"}
         svc.config_effort = "high"
 
-        with mock.patch.dict("os.environ", {"STRATA_QWEN4_PIN_EFFORT": "1"}):
+        with mock.patch.dict("os.environ", {**os_env, "STRATA_QWEN4_PIN_EFFORT": "1"}, clear=True):
             # Unspecified effort filled by with_shared remains uncapped (None), matching stock Qwen4 default.
             shared_req = svc.with_shared({"messages": [{"role": "user", "content": "hi"}]}, "openai")
             self.assertTrue(shared_req.get("strata_shared_effort"))
@@ -169,6 +200,58 @@ class PinnedEffort(unittest.TestCase):
             self.assertIsNone(svc.reasoning_budget({"strata_effort": "off"}))
             self.assertEqual(svc.reasoning_budget({"strata_effort": "low", "reasoning_budget_tokens": 512}), 512)
             self.assertIsNone(svc.reasoning_budget({"strata_effort": "high", "reasoning_budget_tokens": 0}))
+
+        # Partial key=value override via STRATA_QWEN4_PIN_BUDGETS (aliases max/maximum update xhigh too).
+        with mock.patch.dict(
+            "os.environ",
+            {**os_env, "STRATA_QWEN4_PIN_EFFORT": "low", "STRATA_QWEN4_PIN_BUDGETS": "low=512, high=0, max=8192"},
+            clear=True,
+        ):
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "low"}), 512)
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "medium"}), 768)
+            self.assertIsNone(svc.reasoning_budget({"strata_effort": "high"}))
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "xhigh"}), 8192)
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "max"}), 8192)
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "maximum"}), 8192)
+            self.assertIsNone(svc.reasoning_budget({"strata_effort": "off"}))
+            # Per-request explicit reasoning_budget_tokens still wins over env budgets.
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "low", "reasoning_budget_tokens": 128}), 128)
+
+        # Single integer shorthand: 0 disables automatic caps; positive N caps all active tiers (not off/none).
+        with mock.patch.dict(
+            "os.environ",
+            {**os_env, "STRATA_QWEN4_PIN_EFFORT": "xhigh", "STRATA_QWEN4_PIN_BUDGETS": "0"},
+            clear=True,
+        ):
+            for word in ("low", "medium", "high", "xhigh", "max", "off"):
+                self.assertIsNone(svc.reasoning_budget({"strata_effort": word}))
+
+        with mock.patch.dict(
+            "os.environ",
+            {**os_env, "STRATA_QWEN4_PIN_EFFORT": "high", "STRATA_QWEN4_PIN_BUDGETS": "1024"},
+            clear=True,
+        ):
+            for word in ("low", "medium", "high", "xhigh", "max"):
+                self.assertEqual(svc.reasoning_budget({"strata_effort": word}), 1024)
+            self.assertIsNone(svc.reasoning_budget({"strata_effort": "off"}))
+            self.assertIsNone(svc.reasoning_budget({"strata_effort": "none"}))
+
+        # JSON object override.
+        with mock.patch.dict(
+            "os.environ",
+            {**os_env, "STRATA_QWEN4_PIN_EFFORT": "1", "STRATA_QWEN4_PIN_BUDGETS": '{"low": 300, "xhigh": 6000}'},
+            clear=True,
+        ):
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "low"}), 300)
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "medium"}), 768)
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "high"}), 1536)
+            self.assertEqual(svc.reasoning_budget({"strata_effort": "xhigh"}), 6000)
+
+        # Invalid STRATA_QWEN4_PIN_BUDGETS values fail loudly.
+        for bad in ("-1", "low=-5", "bogus=100", "low=abc", "low", "{bad", '{"low": true}', '["low"]'):
+            with self.subTest(bad=bad), mock.patch.dict("os.environ", {**os_env, "STRATA_QWEN4_PIN_BUDGETS": bad}, clear=True):
+                with self.assertRaises(ValueError):
+                    D.pinned_budgets()
 
 
 if __name__ == "__main__":

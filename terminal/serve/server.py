@@ -10635,6 +10635,19 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     line = thinking_level_line(svc.config_effort, svc.inkling, level_source)
     if line:
         print(line, flush=True)
+    if qwen4_kind.is_qwen4(cfg):
+        try:
+            pin_level = qwen4_dialect.pinned_effort_level()
+            if pin_level is not None:
+                pin_budgets = qwen4_dialect.pinned_budgets()
+                print(
+                    f"[strata] Qwen4 pinned effort header: {pin_level} "
+                    f"(STRATA_QWEN4_PIN_EFFORT; budgets low={pin_budgets['low']} medium={pin_budgets['medium']} "
+                    f"high={pin_budgets['high']} xhigh={pin_budgets['xhigh']})",
+                    flush=True,
+                )
+        except ValueError as e:
+            raise SystemExit(f"[strata] {e}")
     svc.codex_thread_titles = cfg.get("codex_thread_titles") is True    # #923: opt-in, off by default
     svc.codex_compaction_cache = cfg.get("codex_compaction_cache") is True   # #924: opt-in, off by default
     try:
