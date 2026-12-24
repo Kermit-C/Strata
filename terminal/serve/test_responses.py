@@ -495,13 +495,16 @@ class OverHttp(Server):
         self.assertIn("<think>\n\n</think>", self.tok.decode(self.engine.last_prompt))
 
     def test_errors_use_the_responses_format(self):
-        for body, param in (({"model": "m"}, "input"), ({"model": "m", "input": "x", "previous_response_id": "r"},
-                                                         "previous_response_id"),
+        for body, param in (({"model": "m"}, "input"), ({"model": "m", "input": "x", "conversation": "c"},
+                                                         "conversation"),
                             ({"model": "m", "input": "x", "reasoning": {"effort": "huge"}}, "reasoning.effort")):
             code, r = self.post(body)
             self.assertEqual(code, 400)
             self.assertEqual(set(r["error"]), {"message", "type", "param", "code"})
             self.assertEqual(r["error"]["param"], param)
+        code, r = self.post({"model": "m", "input": "x", "previous_response_id": "r"})
+        self.assertEqual((code, r["error"]["param"], r["error"]["code"]),
+                         (404, "previous_response_id", "previous_response_not_found"))
         code, r = self.post({}, path="/v1/responses/resp_123/cancel")
         self.assertEqual(code, 404)
         self.assertEqual(r["error"]["code"], "not_found")
@@ -1625,10 +1628,544 @@ class ResponsesStrataPrefix(Server):
         self.assertEqual(code, 200)
         self.assertIsNone(self.last_pin()[1])
 
-        # Stateless contract unchanged: previous_response_id still returns 400.
+        # Unknown previous_response_id returns 404 previous_response_not_found when prefix store is on,
+        # and 400 unsupported_parameter when prefix store is disabled.
         code, r = self.post({"model": "m", "input": items, "previous_response_id": "resp_1",
                              "strata_prefix": {"input_items": 1}})
-        self.assertEqual((code, r["error"]["param"]), (400, "previous_response_id"))
+        self.assertEqual((code, r["error"]["param"], r["error"]["code"]),
+                         (404, "previous_response_id", "previous_response_not_found"))
+        self.svc.prefix_store.enabled = False
+        try:
+            code, r = self.post({"model": "m", "input": items, "previous_response_id": "resp_1",
+                                 "strata_prefix": {"input_items": 1}})
+            self.assertEqual((code, r["error"]["param"], r["error"]["code"]),
+                             (400, "previous_response_id", "unsupported_parameter"))
+        finally:
+            self.svc.prefix_store.enabled = True
+
+
+class ResponsesPrefixStore(Server):
+    """POST /v1/responses strata_prefix + store:true frozen-prefix stateful delta protocol."""
+
+    def setUp(self):
+        super().setUp()
+        self._tmp = tempfile.TemporaryDirectory()
+        self._vision_dir = Path(self._tmp.name)
+        self._token_counts: dict[str, int] = {}
+        self._encode_calls: dict[str, int] = {}
+
+        outer = self
+
+        class FakeVision:
+            def __init__(self):
+                self.dir = outer._vision_dir
+                self.cache: dict[str, tuple[Path, int]] = {}
+
+            def encode(self, source):
+                if source in self.cache:
+                    return self.cache[source]
+                outer._encode_calls[source] = outer._encode_calls.get(source, 0) + 1
+                name = hashlib.sha256(str(source).encode("utf-8")).hexdigest()[:16]
+                p = self.dir / f"{name}.sve"
+                p.write_bytes(b"rows")
+                res = (p, outer._token_counts.get(source, 6))
+                self.cache[source] = res
+                return res
+
+        self.svc.vision = FakeVision()
+        self.recorded: list[tuple[list[int], dict]] = []
+        self._reused_next: int | None = None
+        orig_generate = self.engine.generate
+
+        def spy_generate(ids, max_new, sampling, cancel, embeddings=None):
+            self.recorded.append((list(ids), dict(sampling)))
+            emitted = 0
+            try:
+                for t in orig_generate(ids, max_new, sampling, cancel, embeddings=embeddings):
+                    emitted += 1
+                    yield t
+            finally:
+                if self._reused_next is not None:
+                    self.engine.last = {
+                        **(self.engine.last if isinstance(getattr(self.engine, "last", None), dict) else {}),
+                        "prompt_tokens": len(ids), "generated": emitted, "prompt_ms": 1.0, "decode_ms": 1.0,
+                        "finish": "stop", "reused": self._reused_next,
+                    }
+
+        self.engine.generate = spy_generate
+
+    def tearDown(self):
+        super().tearDown()
+        self._tmp.cleanup()
+
+    def img_url(self, tag: str, tokens: int) -> str:
+        url = f"data:image/png;base64,{base64.b64encode(tag.encode('utf-8')).decode('ascii')}"
+        self._token_counts[url] = tokens
+        return url
+
+    def last_call(self) -> tuple[list[int], int | None, str]:
+        ids, sampling = self.recorded[-1]
+        prefix = sampling.get("strata_prefix")
+        pin = prefix.get("tokens") if isinstance(prefix, dict) else None
+        return ids, pin, self.tok.decode(ids, errors="replace")
+
+    def test_truncation_chain_and_bitwise_equivalence_with_stateless(self):
+        # T1: freeze item 0 (ALPHA), keep item 1 (BETA) + output (OK1) out of snapshot.
+        self.engine.scripts = [self.tok.encode("OK1<|im_end|>", parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        code1, r1 = self.post({
+            "model": "m",
+            "store": True,
+            "reasoning": {"effort": "none"},
+            "input": [
+                {"role": "user", "content": "code=ALPHA"},
+                {"role": "user", "content": "L3 temp=BETA, say OK1"},
+            ],
+            "strata_prefix": {"input_items": 1},
+        })
+        self.assertEqual(code1, 200, r1)
+        self.assertTrue(r1["store"])
+        self.assertIsNone(r1["previous_response_id"])
+        resp_1 = r1["id"]
+        ids1, pin1, text1 = self.last_call()
+        self.assertIsNotNone(pin1)
+        self.assertIn("code=ALPHA", text1)
+        self.assertIn("temp=BETA", text1)
+
+        # T2: append GAMMA to frozen prefix + temporary DELTA; must see ALPHA, GAMMA, DELTA and NOT BETA or OK1.
+        self._reused_next = pin1
+        code2, r2 = self.post({
+            "model": "m",
+            "store": True,
+            "previous_response_id": resp_1,
+            "reasoning": {"effort": "none"},
+            "input": [
+                {"role": "user", "content": "code=GAMMA"},
+                {"role": "user", "content": "L3 temp=DELTA, list all codes you see"},
+            ],
+            "strata_prefix": {"input_items": 1},
+        })
+        self.assertEqual(code2, 200, r2)
+        self.assertTrue(r2["store"])
+        self.assertEqual(r2["previous_response_id"], resp_1)
+        resp_2 = r2["id"]
+        ids2, pin2, text2 = self.last_call()
+        self.assertIn("code=ALPHA", text2)
+        self.assertIn("code=GAMMA", text2)
+        self.assertIn("temp=DELTA", text2)
+        self.assertNotIn("temp=BETA", text2)
+        self.assertNotIn("OK1", text2)
+        self.assertEqual(r2["usage"]["input_tokens"], len(ids2))
+        self.assertGreater(r2["usage"]["input_tokens_details"]["cached_tokens"], 0)
+        self.assertEqual(r2["usage"]["input_tokens_details"]["cached_tokens"], pin1)
+
+        # Bitwise equivalence with stateless full request.
+        code_sl, _ = self.post({
+            "model": "m",
+            "store": False,
+            "reasoning": {"effort": "none"},
+            "input": [
+                {"role": "user", "content": "code=ALPHA"},
+                {"role": "user", "content": "code=GAMMA"},
+                {"role": "user", "content": "L3 temp=DELTA, list all codes you see"},
+            ],
+            "strata_prefix": {"input_items": 2},
+        })
+        self.assertEqual(code_sl, 200)
+        ids_sl, pin_sl, _ = self.last_call()
+        self.assertEqual(ids2, ids_sl)
+        self.assertEqual(pin2, pin_sl)
+
+        # T3: K=0 (no new frozen items), must see ALPHA and GAMMA, NOT BETA or DELTA; shares frozen_items tuple.
+        code3, r3 = self.post({
+            "model": "m",
+            "store": True,
+            "previous_response_id": resp_2,
+            "reasoning": {"effort": "none"},
+            "input": [{"role": "user", "content": "list all codes"}],
+            "strata_prefix": {"input_items": 0},
+        })
+        self.assertEqual(code3, 200, r3)
+        self.assertTrue(r3["store"])
+        ids3, pin3, text3 = self.last_call()
+        self.assertIn("code=ALPHA", text3)
+        self.assertIn("code=GAMMA", text3)
+        self.assertIn("list all codes", text3)
+        self.assertNotIn("temp=BETA", text3)
+        self.assertNotIn("temp=DELTA", text3)
+        self.assertEqual(pin3, pin2)
+        self.assertEqual(ids3[:pin3], ids2[:pin2])
+        snap2 = self.svc.prefix_store.get(resp_2)
+        snap3 = self.svc.prefix_store.get(r3["id"])
+        self.assertIs(snap3.frozen_items, snap2.frozen_items)
+
+    def test_multimodal_function_call_delta_and_vision_cache_reuse(self):
+        img_l3_1 = self.img_url("l3_1024_1", 50)
+        img_512 = self.img_url("tool_512", 18)
+        img_l3_2 = self.img_url("l3_1024_2", 52)
+        img_l3_3 = self.img_url("l3_1024_3", 55)
+        pad = self.tok.encode("<|image_pad|>", parse_special=True)[0]
+
+        # T1: freeze instructions + tools only (input_items: 0).
+        code1, r1 = self.post({
+            "model": "m",
+            "store": True,
+            "instructions": "L1 system prompt",
+            "tools": TOOLS,
+            "input": [{"role": "user", "content": [
+                {"type": "input_text", "text": "Live 1"},
+                {"type": "input_image", "image_url": img_l3_1},
+            ]}],
+            "strata_prefix": {"input_items": 0},
+        })
+        self.assertEqual(code1, 200, r1)
+        self.assertTrue(r1["store"])
+        resp_1 = r1["id"]
+
+        # T2: omit instructions + tools (inherited), append reasoning + function_call + function_call_output(512px) + L3.
+        delta2_frozen = [
+            {"type": "reasoning", "id": "rs_1", "summary": [],
+             "content": [{"type": "reasoning_text", "text": "inspect screen"}]},
+            {"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": "{\"cmd\":\"snap\"}"},
+            {"type": "function_call_output", "call_id": "c1", "output": [
+                {"type": "input_text", "text": "captured"},
+                {"type": "input_image", "image_url": img_512},
+            ]},
+        ]
+        l3_2 = {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "Live 2"},
+            {"type": "input_image", "image_url": img_l3_2},
+        ]}
+        code2, r2 = self.post({
+            "model": "m",
+            "store": True,
+            "previous_response_id": resp_1,
+            "input": delta2_frozen + [l3_2],
+            "strata_prefix": {"input_items": 3},
+        })
+        self.assertEqual(code2, 200, r2)
+        self.assertTrue(r2["store"])
+        resp_2 = r2["id"]
+        ids2, pin2, text2 = self.last_call()
+        self.assertEqual(ids2[:pin2].count(pad), 18)
+        self.assertEqual(ids2[pin2:].count(pad), 52)
+        self.assertNotIn("Live 1", text2)
+        self.assertEqual(self._encode_calls[img_512], 1)
+
+        # T3: reuse resp_2 with only new L3; img_512 is still in frozen prefix, NOT re-encoded, bitwise identical to stateless.
+        l3_3 = {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "Live 3"},
+            {"type": "input_image", "image_url": img_l3_3},
+        ]}
+        code3, r3 = self.post({
+            "model": "m",
+            "store": True,
+            "previous_response_id": resp_2,
+            "input": [l3_3],
+            "strata_prefix": {"input_items": 0},
+        })
+        self.assertEqual(code3, 200, r3)
+        self.assertTrue(r3["store"])
+        ids3, pin3, text3 = self.last_call()
+        self.assertEqual(pin3, pin2)
+        self.assertEqual(ids3[:pin3], ids2[:pin2])
+        self.assertEqual(ids3[:pin3].count(pad), 18)
+        self.assertEqual(ids3[pin3:].count(pad), 55)
+        self.assertNotIn("Live 2", text3)
+        self.assertEqual(self._encode_calls[img_512], 1)
+
+        # Direct bitwise check against stateless full request.
+        code_sl, _ = self.post({
+            "model": "m",
+            "store": False,
+            "instructions": "L1 system prompt",
+            "tools": TOOLS,
+            "input": delta2_frozen + [l3_3],
+            "strata_prefix": {"input_items": 3},
+        })
+        self.assertEqual(code_sl, 200)
+        ids_sl, pin_sl, _ = self.last_call()
+        self.assertEqual(ids3, ids_sl)
+        self.assertEqual(pin3, pin_sl)
+
+    def test_dual_thinking_effort_switch_and_readonly_branch(self):
+        self.engine.scripts = [self.tok.encode("Ack.<|im_end|>", parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        code1, r1 = self.post({
+            "model": "m",
+            "store": True,
+            "instructions": "Dual thinking sys",
+            "tools": TOOLS,
+            "reasoning": {"effort": "low"},
+            "input": [
+                {"role": "user", "content": "History item 1"},
+                {"role": "user", "content": "Temp L3 root"},
+            ],
+            "strata_prefix": {"input_items": 1},
+        })
+        self.assertEqual(code1, 200, r1)
+        resp_1 = r1["id"]
+        self.assertEqual(len(self.svc.prefix_store), 1)
+
+        # Read-only branch (store: false, omits strata_prefix -> K=0) with effort=none.
+        code_fast, r_fast = self.post({
+            "model": "m",
+            "store": False,
+            "previous_response_id": resp_1,
+            "reasoning": {"effort": "none"},
+            "input": "Fast lane probe",
+        })
+        self.assertEqual(code_fast, 200, r_fast)
+        self.assertFalse(r_fast["store"])
+        self.assertEqual(r_fast["previous_response_id"], resp_1)
+        _, pin_fast, text_fast = self.last_call()
+        self.assertIsNotNone(pin_fast)
+        self.assertIn("<think>\n\n</think>", text_fast)
+        self.assertIn("History item 1", text_fast)
+        self.assertNotIn("Temp L3 root", text_fast)
+        self.assertEqual(len(self.svc.prefix_store), 1)       # read-only branch did not add an entry
+
+        # Slow lane branch with effort=low from the exact same resp_1.
+        code_slow, r_slow = self.post({
+            "model": "m",
+            "store": True,
+            "previous_response_id": resp_1,
+            "reasoning": {"effort": "low"},
+            "input": [
+                {"role": "user", "content": "Slow lane delta"},
+                {"role": "user", "content": "Slow lane L3"},
+            ],
+            "strata_prefix": {"input_items": 1},
+        })
+        self.assertEqual(code_slow, 200, r_slow)
+        self.assertTrue(r_slow["store"])
+        _, pin_slow, text_slow = self.last_call()
+        self.assertIsNotNone(pin_slow)
+        self.assertNotIn("<think>\n\n</think>", text_slow)
+        self.assertIn("History item 1", text_slow)
+        self.assertNotIn("Fast lane probe", text_slow)
+        self.assertEqual(len(self.svc.prefix_store), 2)
+
+    def test_stream_prewarm_incomplete_commits_and_failed_does_not_commit(self):
+        # Streaming normal completion: response.created and response.completed both report store: true.
+        code1, ev1 = self.post({
+            "model": "m",
+            "stream": True,
+            "store": True,
+            "input": [{"role": "user", "content": "Frozen stream"}, {"role": "user", "content": "L3 stream"}],
+            "strata_prefix": {"input_items": 1},
+        })
+        self.assertEqual(code1, 200)
+        created1 = next(e["response"] for e in ev1 if e["type"] == "response.created")
+        done1 = ev1[-1]["response"]
+        self.assertEqual(ev1[-1]["type"], "response.completed")
+        self.assertTrue(created1["store"])
+        self.assertTrue(done1["store"])
+        self.assertEqual(created1["id"], done1["id"])
+        self.assertIsNotNone(self.svc.prefix_store.get(done1["id"]))
+
+        # Streaming prewarm (max_output_tokens=1 -> response.incomplete): commits snapshot & usable on next turn.
+        self.engine.scripts = [self.tok.encode("one two three four<|im_end|>", parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        code_pw, ev_pw = self.post({
+            "model": "m",
+            "stream": True,
+            "store": True,
+            "max_output_tokens": 1,
+            "reasoning": {"effort": "none"},
+            "input": [{"role": "user", "content": "Prewarm frozen"}, {"role": "user", "content": "Prewarm tail"}],
+            "strata_prefix": {"input_items": 1},
+        })
+        self.assertEqual(code_pw, 200)
+        created_pw = next(e["response"] for e in ev_pw if e["type"] == "response.created")
+        done_pw = ev_pw[-1]["response"]
+        self.assertEqual(ev_pw[-1]["type"], "response.incomplete")
+        self.assertTrue(created_pw["store"])
+        self.assertTrue(done_pw["store"])
+        self.assertEqual(created_pw["id"], done_pw["id"])
+
+        code_next, r_next = self.post({
+            "model": "m",
+            "store": True,
+            "previous_response_id": done_pw["id"],
+            "reasoning": {"effort": "none"},
+            "input": [{"role": "user", "content": "Foreground live"}],
+            "strata_prefix": {"input_items": 0},
+        })
+        self.assertEqual(code_next, 200, r_next)
+        _, _, text_next = self.last_call()
+        self.assertIn("Prewarm frozen", text_next)
+        self.assertNotIn("Prewarm tail", text_next)
+
+        # Failed structured output must NOT commit a snapshot.
+        before_count = len(self.svc.prefix_store)
+        self.engine.scripts = [self.tok.encode("not valid json<|im_end|>", parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        code_fail, r_fail = self.post({
+            "model": "m",
+            "store": True,
+            "reasoning": {"effort": "none"},
+            "text": {"format": {"type": "json_object"}},
+            "input": [{"role": "user", "content": "Broken frozen"}, {"role": "user", "content": "Broken L3"}],
+            "strata_prefix": {"input_items": 1},
+        })
+        self.assertEqual((code_fail, r_fail["error"]["code"]), (502, "structured_output_failed"))
+        self.assertEqual(len(self.svc.prefix_store), before_count)
+
+    def test_miss_eviction_ttl_unload_disabled_and_consistency_errors(self):
+        # 1. Backward compatibility: store: true without strata_prefix (or non-item cut) -> store: false.
+        code, r = self.post({"model": "m", "store": True, "input": "hi"})
+        self.assertEqual((code, r["store"]), (200, False))
+        code, r = self.post({"model": "m", "store": True,
+                             "input": [{"role": "user", "content": "a"}, {"role": "user", "content": "b"}],
+                             "strata_prefix": {"tokens": 3}})
+        self.assertEqual((code, r["store"]), (200, False))
+        self.assertEqual(len(self.svc.prefix_store), 0)
+
+        # 2. Root snapshot with instructions + tools.
+        code1, r1 = self.post({
+            "model": "m",
+            "store": True,
+            "instructions": "Sys A",
+            "tools": TOOLS,
+            "input": [{"role": "user", "content": "F1"}, {"role": "user", "content": "L3"}],
+            "strata_prefix": {"input_items": 1},
+        })
+        self.assertEqual((code1, r1["store"]), (200, True))
+        resp_1 = r1["id"]
+
+        # Matching explicit instructions & tools are accepted.
+        code_ok, r_ok = self.post({
+            "model": "m",
+            "store": False,
+            "previous_response_id": resp_1,
+            "instructions": "Sys A",
+            "tools": TOOLS,
+            "input": [{"role": "user", "content": "L3 again"}],
+            "strata_prefix": {"input_items": 0},
+        })
+        self.assertEqual(code_ok, 200, r_ok)
+
+        # Mismatched instructions or tools -> HTTP 400.
+        for bad_patch, param in (
+            ({"instructions": "Sys B"}, "instructions"),
+            ({"instructions": ""}, "instructions"),
+            ({"tools": []}, "tools"),
+            ({"tools": OTHER_TOOLS}, "tools"),
+        ):
+            with self.subTest(bad_patch=bad_patch):
+                code, r = self.post({
+                    "model": "m",
+                    "store": True,
+                    "previous_response_id": resp_1,
+                    "input": [{"role": "user", "content": "x"}],
+                    "strata_prefix": {"input_items": 0},
+                    **bad_patch,
+                })
+                self.assertEqual((code, r["error"]["param"]), (400, param))
+
+        # Invalid delta strata_prefix (missing when store=true, out of range, non-item, or splitting merged turn) -> 400.
+        split_delta = [
+            {"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": "{\"cmd\":\"a\"}"},
+            {"type": "function_call", "call_id": "c2", "name": "exec_command", "arguments": "{\"cmd\":\"b\"}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "1"},
+            {"type": "function_call_output", "call_id": "c2", "output": "2"},
+            {"role": "user", "content": "live"},
+        ]
+        for body in (
+            {"model": "m", "store": True, "previous_response_id": resp_1, "input": [{"role": "user", "content": "x"}]},
+            {"model": "m", "store": True, "previous_response_id": resp_1, "input": [{"role": "user", "content": "x"}],
+             "strata_prefix": {"input_items": 1}},
+            {"model": "m", "store": True, "previous_response_id": resp_1, "input": [{"role": "user", "content": "x"}],
+             "strata_prefix": {"tokens": 5}},
+            {"model": "m", "store": True, "previous_response_id": resp_1, "input": split_delta,
+             "strata_prefix": {"input_items": 1}},
+        ):
+            with self.subTest(body=body):
+                code, r = self.post(body)
+                self.assertEqual(code, 400, (body, r))
+                self.assertTrue((r["error"]["param"] or "").startswith("strata_prefix"), (body, r))
+
+        # 3. Unknown previous_response_id -> 404 previous_response_not_found.
+        code, r = self.post({"model": "m", "input": "x", "previous_response_id": "resp_missing"})
+        self.assertEqual((code, r["error"]["code"]), (404, "previous_response_not_found"))
+
+        # 4. LRU eviction & TTL expiration & unload clear -> 404 previous_response_not_found.
+        now = [1000.0]
+        self.svc.prefix_store = responses.PrefixSnapshotStore(
+            enabled=True, max_entries=2, max_bytes=1024 * 1024, ttl_s=60.0, clock=lambda: now[0]
+        )
+        ids_created = []
+        for idx in range(3):
+            code, r = self.post({
+                "model": "m",
+                "store": True,
+                "input": [{"role": "user", "content": f"root-{idx}"}, {"role": "user", "content": "tail"}],
+                "strata_prefix": {"input_items": 1},
+            })
+            self.assertEqual((code, r["store"]), (200, True))
+            ids_created.append(r["id"])
+        # Oldest (root-0) was evicted by max_entries=2.
+        code, r = self.post({"model": "m", "input": "x", "previous_response_id": ids_created[0]})
+        self.assertEqual((code, r["error"]["code"]), (404, "previous_response_not_found"))
+        # root-2 still hits before TTL.
+        code, _ = self.post({"model": "m", "store": False, "input": "x", "previous_response_id": ids_created[2]})
+        self.assertEqual(code, 200)
+        # Advance clock past TTL -> expires to 404.
+        now[0] += 61.0
+        code, r = self.post({"model": "m", "input": "x", "previous_response_id": ids_created[2]})
+        self.assertEqual((code, r["error"]["code"]), (404, "previous_response_not_found"))
+        self.assertEqual(self.svc.prefix_store.total_bytes, 0)
+
+        # Unload / _clear_prompt_caches clears store.
+        code, r = self.post({
+            "model": "m",
+            "store": True,
+            "input": [{"role": "user", "content": "before-unload"}, {"role": "user", "content": "tail"}],
+            "strata_prefix": {"input_items": 1},
+        })
+        self.assertEqual((code, r["store"]), (200, True))
+        self.svc._clear_prompt_caches()
+        code, r = self.post({"model": "m", "input": "x", "previous_response_id": r["id"]})
+        self.assertEqual((code, r["error"]["code"]), (404, "previous_response_not_found"))
+
+        # 5. Store disabled -> previous_response_id returns 400 unsupported_parameter; root store=true -> store: false.
+        self.svc.prefix_store.enabled = False
+        code, r = self.post({
+            "model": "m",
+            "store": True,
+            "input": [{"role": "user", "content": "disabled"}, {"role": "user", "content": "tail"}],
+            "strata_prefix": {"input_items": 1},
+        })
+        self.assertEqual((code, r["store"]), (200, False))
+        code, r = self.post({"model": "m", "input": "x", "previous_response_id": "resp_any"})
+        self.assertEqual((code, r["error"]["code"]), (400, "unsupported_parameter"))
+
+    def test_store_deduplicated_bytes_and_max_bytes_eviction(self):
+        store = responses.PrefixSnapshotStore(enabled=True, max_entries=16, max_bytes=3000, ttl_s=60.0)
+        shared_item = {"role": "user", "content": "A" * 1000}
+        snap1 = responses.PrefixSnapshot("resp_1", "m", "Sys", (), (shared_item,), store.now())
+        self.assertTrue(store.put(snap1))
+        bytes_after_1 = store.total_bytes
+        self.assertGreater(bytes_after_1, 1000)
+        # Child snapshot sharing `shared_item` and adding a small item does NOT double-count `shared_item`.
+        small_item = {"role": "user", "content": "B" * 100}
+        snap2 = responses.PrefixSnapshot("resp_2", "m", snap1.instructions, snap1.tools,
+                                         snap1.frozen_items + (small_item,), store.now())
+        self.assertTrue(store.put(snap2, keep_id="resp_1"))
+        self.assertLess(store.total_bytes - bytes_after_1, 500)
+        # Unrelated large snapshot forces eviction of oldest (resp_1), while keeping resp_2 if within cap.
+        other_item = {"role": "user", "content": "C" * 1500}
+        snap3 = responses.PrefixSnapshot("resp_3", "m", "Sys2", (), (other_item,), store.now())
+        self.assertTrue(store.put(snap3))
+        self.assertLessEqual(store.total_bytes, 3000)
+        # Single snapshot larger than max_bytes is rejected cleanly without corrupting store.
+        huge = responses.PrefixSnapshot("resp_huge", "m", None, (), ({"role": "user", "content": "Z" * 5000},), store.now())
+        self.assertFalse(store.can_fit(huge))
+        self.assertFalse(store.put(huge))
+        self.assertIsNone(store.get("resp_huge"))
+        store.clear()
+        self.assertEqual(store.total_bytes, 0)
 
 
 if __name__ == "__main__":

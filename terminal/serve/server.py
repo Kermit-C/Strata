@@ -4769,6 +4769,7 @@ class Service:
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
+        self.prefix_store = responses_api.PrefixSnapshotStore()   # bounded LRU for /v1/responses strata_prefix + store:true snapshots
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.model_arch = None                        # the config's family ("qwen4exp", "qwen35moe"): None = no model-card defaults
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
@@ -5743,6 +5744,9 @@ class Service:
             clear = getattr(tok, "clear_caches", None)
             if callable(clear):
                 clear()
+        prefix_store = getattr(self, "prefix_store", None)
+        if prefix_store is not None:
+            prefix_store.clear()
 
     def unload(self, idle_for: float | None = None) -> str:
         """Stop the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, or
@@ -9250,7 +9254,7 @@ def make_handler(svc: Service):
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
-                ids, thinking, tools, max_new, asm, validator, req, force = self._responses_prepare(req, cancel)
+                ids, thinking, tools, max_new, asm, validator, req, force, pending_snapshot, parent_id = self._responses_prepare(req, cancel)
             except ClientGone:
                 self._note(outcome="disconnected")
                 return
@@ -9285,7 +9289,14 @@ def make_handler(svc: Service):
                     elif kind == "done":
                         done = x
                 if done is not None and done["finish"] != "cancel" and not cancel.is_set():
-                    yield from asm.finish(done, check)
+                    out_events = asm.finish(done, check)
+                    prefix_store = getattr(svc, "prefix_store", None)
+                    if pending_snapshot is not None and prefix_store is not None:
+                        if not prefix_store.put(pending_snapshot, keep_id=parent_id):
+                            asm.response["store"] = False
+                            if out_events and isinstance(out_events[-1].get("response"), dict):
+                                out_events[-1]["response"]["store"] = False
+                    yield from out_events
                 elif cancel.is_set() or (done or {}).get("finish") == "cancel":
                     # no final event exists: collect() must not read the last delta as the answer, a stream must not
                     # end without response.failed.  Cancelled by cancel_owned_requests, or by a client that left
@@ -9365,8 +9376,12 @@ def make_handler(svc: Service):
                 pass
 
         def _responses_prepare(self, req, cancel=None):
-            responses_api.check_request(req)
+            prefix_store = getattr(svc, "prefix_store", None)
+            store_enabled = bool(prefix_store is not None and prefix_store.enabled)
+            responses_api.check_request(req, prefix_store_enabled=store_enabled)
             req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored here: Codex gives every sub-agent the same key (serve/responses.py)
+            prefix_res = responses_api.resolve_prefix_request(req, prefix_store, svc.model)
+            req = prefix_res.req
             raw_messages = responses_api.input_messages(req)
             messages = raw_messages
             tools, names, skipped = responses_api.request_tools(req)
@@ -9384,6 +9399,13 @@ def make_handler(svc: Service):
             if validator is not None and native_format:
                 kw = {**kw, "json_schema": format_schema(responses_api.text_format(req))}
             mapped_prefix = responses_api.map_strata_prefix(req, raw_messages, formatted_messages=messages)
+            if prefix_res.strict_prefix and not mapped_prefix:
+                raise ResponsesError(
+                    "strata_prefix cut does not form a usable message boundary on the reconstructed conversation",
+                    "strata_prefix",
+                )
+            pending_snapshot = (responses_api.build_prefix_snapshot(prefix_res, prefix_store, svc.model)
+                                if mapped_prefix else None)
             if mapped_prefix is not None:
                 req = {**req, "strata_prefix": dict(mapped_prefix) if mapped_prefix else None}
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
@@ -9446,10 +9468,15 @@ def make_handler(svc: Service):
                 tools = tools + [t for t in found if t["name"] not in names]
                 names = {**found_names, **names}
             include = req.get("include") if isinstance(req.get("include"), list) else []
-            asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
-                                          "reasoning.encrypted_content" in include, validator is not None)
+            asm = responses_api.Assembler(
+                req, svc.model_for(req), len(ids), names,
+                "reasoning.encrypted_content" in include, validator is not None,
+                store=(pending_snapshot is not None),
+                previous_response_id=prefix_res.parent_id,
+                response_id=(pending_snapshot.response_id if pending_snapshot is not None else None),
+            )
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
-            return ids, thinking, tools, max_new, asm, validator, req, force
+            return ids, thinking, tools, max_new, asm, validator, req, force, pending_snapshot, prefix_res.parent_id
 
         def _count_tokens(self, req):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would

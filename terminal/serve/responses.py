@@ -25,9 +25,13 @@ Based on #630 by CC-David-CC (the item/event assembler, namespace tools, call_id
 from __future__ import annotations
 
 import base64
+import collections
 import copy
+from dataclasses import dataclass
 import json
+import os
 import re
+import threading
 import time
 import uuid
 
@@ -329,6 +333,36 @@ def input_messages(req: dict) -> list[dict]:
     return _late_system_to_user(messages)
 
 
+def _validate_strata_prefix_spec(spec) -> None:
+    """Validate the shape and integer bounds of a `/v1/responses` `strata_prefix` spec (HTTP 400 on error)."""
+    valid_shapes = ({"input_items"}, {"messages"}, {"tokens"}, {"message", "chars"})
+    if not isinstance(spec, dict) or not spec or set(spec) not in valid_shapes:
+        raise ResponsesError(
+            'strata_prefix: {"input_items": K} (the first K input items), {"messages": K}, '
+            '{"message": I, "chars": N} or {"tokens": N}',
+            "strata_prefix",
+        )
+    for k, v in spec.items():
+        floor = 0 if k in ("message", "input_items") else 1
+        if not isinstance(v, int) or isinstance(v, bool) or v < floor:
+            raise ResponsesError(
+                f"strata_prefix.{k}: a whole number ({floor} or more)",
+                f"strata_prefix.{k}",
+            )
+
+
+def _normalize_input_items(req: dict) -> list[dict]:
+    """Normalize `req["input"]` (string or list) into a list of input item dicts."""
+    raw_input = req.get("input")
+    if raw_input is None:
+        raise ResponsesError("input is required: a string or an array of input items", "input", "missing_required_parameter")
+    if isinstance(raw_input, str):
+        return [{"type": "message", "role": "user", "content": raw_input}]
+    if not isinstance(raw_input, list):
+        raise ResponsesError("input must be a string or an array of input items", "input")
+    return raw_input
+
+
 def map_strata_prefix(req: dict, messages: list[dict], *, formatted_messages: list[dict] | None = None) -> dict | None:
     """Translate a `/v1/responses` `strata_prefix` spec into the internal `messages` spec for `Service.resolve_prefix()`.
 
@@ -344,20 +378,7 @@ def map_strata_prefix(req: dict, messages: list[dict], *, formatted_messages: li
     spec = req.get("strata_prefix")
     if spec is None:
         return None
-    valid_shapes = ({"input_items"}, {"messages"}, {"tokens"}, {"message", "chars"})
-    if not isinstance(spec, dict) or not spec or set(spec) not in valid_shapes:
-        raise ResponsesError(
-            'strata_prefix: {"input_items": K} (the first K input items), {"messages": K}, '
-            '{"message": I, "chars": N} or {"tokens": N}',
-            "strata_prefix",
-        )
-    for k, v in spec.items():
-        floor = 0 if k in ("message", "input_items") else 1
-        if not isinstance(v, int) or isinstance(v, bool) or v < floor:
-            raise ResponsesError(
-                f"strata_prefix.{k}: a whole number ({floor} or more)",
-                f"strata_prefix.{k}",
-            )
+    _validate_strata_prefix_spec(spec)
     if "input_items" not in spec and "messages" not in spec:
         return dict(spec)
 
@@ -685,11 +706,339 @@ def text_format(req: dict):
     raise ResponsesError("text.format.type must be text, json_object or json_schema", "text.format.type")
 
 
-def check_request(req: dict) -> None:
-    """What this stateless server cannot do, refused before anything runs."""
-    if req.get("previous_response_id"):
-        raise ResponsesError("this server keeps no responses (stateless): send the whole conversation in input "
-                             "instead of previous_response_id", "previous_response_id", "unsupported_parameter")
+# ------------------------------------------------------------------------------------------------ frozen prefix store
+DEFAULT_PREFIX_STORE_ENTRIES = 256
+DEFAULT_PREFIX_STORE_BYTES = 256 * 1024 * 1024   # 256 MiB deduplicated payload budget
+DEFAULT_PREFIX_STORE_TTL_S = 1800.0              # 30 minutes
+
+
+def prefix_store_enabled() -> bool:
+    """Whether `strata_prefix` + `store: true` frozen-prefix snapshots are enabled (default on; `=0` disables)."""
+    val = os.environ.get("STRATA_PREFIX_STORE", "").strip().lower()
+    return val not in ("0", "false", "off", "no")
+
+
+def _approx_bytes(obj) -> int:
+    """Fast iterative estimate of a JSON-like value's byte footprint (strings/bytes dominate)."""
+    total = 0
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            total += len(cur)
+        elif isinstance(cur, (bytes, bytearray)):
+            total += len(cur)
+        elif isinstance(cur, dict):
+            total += 32 * len(cur)
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            total += 8 * len(cur)
+            stack.extend(cur)
+        else:
+            total += 16
+    return total
+
+
+@dataclass(frozen=True)
+class PrefixSnapshot:
+    """Immutable frozen-prefix snapshot anchored strictly at `strata_prefix` (never includes L2_mutable, L3, or output)."""
+    response_id: str
+    model: str
+    instructions: object
+    tools: tuple[dict, ...]
+    frozen_items: tuple[dict, ...]
+    created_at: float
+
+
+@dataclass(frozen=True)
+class PrefixResolution:
+    """Result of resolving `previous_response_id` + `store` + `strata_prefix` before prompt construction."""
+    req: dict
+    parent_id: str | None
+    parent_snapshot: PrefixSnapshot | None
+    frozen_cut: int | None
+    delta_frozen_items: tuple[dict, ...]
+    strict_prefix: bool
+
+
+class PrefixSnapshotStore:
+    """Bounded in-memory LRU+TTL store for frozen `strata_prefix` snapshots with structural sharing & deduplicated memory accounting."""
+
+    def __init__(self, *, enabled: bool | None = None, max_entries: int = DEFAULT_PREFIX_STORE_ENTRIES,
+                 max_bytes: int = DEFAULT_PREFIX_STORE_BYTES, ttl_s: float = DEFAULT_PREFIX_STORE_TTL_S,
+                 clock=time.monotonic):
+        self.enabled = prefix_store_enabled() if enabled is None else bool(enabled)
+        self.max_entries = int(max_entries)
+        self.max_bytes = int(max_bytes)
+        self.ttl_s = float(ttl_s)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: collections.OrderedDict[str, tuple[PrefixSnapshot, float]] = collections.OrderedDict()
+        self._obj_refs: dict[int, list[int]] = {}     # id(shared_obj) -> [refcount, approx_bytes]
+        self._total_bytes = 0
+
+    def now(self) -> float:
+        return self._clock()
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
+
+    def __len__(self) -> int:
+        with self._lock:
+            self._purge_expired_locked()
+            return len(self._entries)
+
+    @staticmethod
+    def _tracked_units(snap: PrefixSnapshot) -> list[tuple[int, object]]:
+        units: list[tuple[int, object]] = []
+        seen: set[int] = set()
+
+        def add(obj):
+            oid = id(obj)
+            if oid not in seen:
+                seen.add(oid)
+                units.append((oid, obj))
+
+        if snap.instructions is not None:
+            add(snap.instructions)
+        if snap.tools:
+            add(snap.tools)
+        for item in snap.frozen_items:
+            add(item)
+        return units
+
+    def _snapshot_bytes(self, snap: PrefixSnapshot) -> int:
+        return sum(_approx_bytes(obj) for _, obj in self._tracked_units(snap))
+
+    def can_fit(self, snap: PrefixSnapshot) -> bool:
+        if not self.enabled or self.max_entries < 1 or self.max_bytes < 1:
+            return False
+        return self._snapshot_bytes(snap) <= self.max_bytes
+
+    def _add_locked(self, snap: PrefixSnapshot, now: float) -> None:
+        for oid, obj in self._tracked_units(snap):
+            rec = self._obj_refs.get(oid)
+            if rec is None:
+                size = _approx_bytes(obj)
+                self._obj_refs[oid] = [1, size]
+                self._total_bytes += size
+            else:
+                rec[0] += 1
+        self._entries[snap.response_id] = (snap, now)
+        self._entries.move_to_end(snap.response_id)
+
+    def _remove_locked(self, response_id: str) -> None:
+        removed = self._entries.pop(response_id, None)
+        if removed is None:
+            return
+        snap, _ = removed
+        for oid, _ in self._tracked_units(snap):
+            rec = self._obj_refs.get(oid)
+            if rec is None:
+                continue
+            rec[0] -= 1
+            if rec[0] <= 0:
+                self._total_bytes = max(0, self._total_bytes - rec[1])
+                self._obj_refs.pop(oid, None)
+
+    def _purge_expired_locked(self) -> None:
+        if self.ttl_s <= 0 or not self._entries:
+            return
+        cutoff = self._clock() - self.ttl_s
+        expired = [rid for rid, (_, last_used) in self._entries.items() if last_used < cutoff]
+        for rid in expired:
+            self._remove_locked(rid)
+
+    def get(self, response_id: str, *, model: str | None = None) -> PrefixSnapshot | None:
+        if not self.enabled:
+            return None
+        with self._lock:
+            self._purge_expired_locked()
+            entry = self._entries.get(response_id)
+            if entry is None:
+                return None
+            snap, _ = entry
+            if model is not None and snap.model != model:
+                return None
+            self._entries[response_id] = (snap, self._clock())
+            self._entries.move_to_end(response_id)
+            return snap
+
+    def put(self, snap: PrefixSnapshot, *, keep_id: str | None = None) -> bool:
+        if not self.enabled or self.max_entries < 1 or self.max_bytes < 1:
+            return False
+        if self._snapshot_bytes(snap) > self.max_bytes:
+            return False
+        with self._lock:
+            self._purge_expired_locked()
+            if snap.response_id in self._entries:
+                self._remove_locked(snap.response_id)
+            self._add_locked(snap, self._clock())
+            protected = {snap.response_id}
+            if keep_id:
+                protected.add(keep_id)
+            while len(self._entries) > self.max_entries or self._total_bytes > self.max_bytes:
+                victim = next((rid for rid in self._entries if rid not in protected), None)
+                if victim is None and keep_id and keep_id in self._entries and keep_id != snap.response_id:
+                    victim = keep_id
+                if victim is None:
+                    break
+                self._remove_locked(victim)
+            return snap.response_id in self._entries
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._obj_refs.clear()
+            self._total_bytes = 0
+
+
+def resolve_prefix_request(req: dict, store: PrefixSnapshotStore | None, model: str) -> PrefixResolution:
+    """Resolve `previous_response_id` + `store` + `strata_prefix` into a full logical request for the stateless path."""
+    prev_id = req.get("previous_response_id")
+    store_on = store is not None and store.enabled
+    if prev_id:
+        if not store_on:
+            raise ResponsesError("this server keeps no responses (stateless): send the whole conversation in input "
+                                 "instead of previous_response_id", "previous_response_id", "unsupported_parameter")
+        parent = store.get(prev_id, model=model)
+        if parent is None:
+            raise ResponsesError(
+                f"previous_response_id {prev_id!r} was not found (expired, evicted, or unknown)",
+                "previous_response_id", "previous_response_not_found", status=404,
+            )
+        if "instructions" in req and req["instructions"] is not None:
+            if req["instructions"] != parent.instructions:
+                raise ResponsesError(
+                    "instructions must match the stored prefix snapshot (or be omitted to inherit it)",
+                    "instructions",
+                )
+        eff_instructions = parent.instructions
+
+        if "tools" in req and req["tools"] is not None:
+            if not isinstance(req["tools"], list):
+                raise ResponsesError("tools must be an array", "tools")
+            if req["tools"] != list(parent.tools):
+                raise ResponsesError(
+                    "tools must match the stored prefix snapshot (or be omitted to inherit them)",
+                    "tools",
+                )
+        eff_tools = list(parent.tools)
+
+        delta_items = _normalize_input_items(req)
+        if not delta_items:
+            raise ResponsesError("input must contain at least one item when using previous_response_id", "input")
+
+        wants_store = req.get("store") is True
+        spec = req.get("strata_prefix")
+        if spec is None:
+            if wants_store:
+                raise ResponsesError(
+                    'strata_prefix: {"input_items": K} is required with store=true and previous_response_id',
+                    "strata_prefix",
+                )
+            rel_cut = 0
+        else:
+            _validate_strata_prefix_spec(spec)
+            if "input_items" not in spec and "messages" not in spec:
+                raise ResponsesError(
+                    'strata_prefix with previous_response_id requires {"input_items": K} (or {"messages": K})',
+                    "strata_prefix",
+                )
+            key = "input_items" if "input_items" in spec else "messages"
+            rel_cut = spec[key]
+            if rel_cut >= len(delta_items):
+                raise ResponsesError(
+                    f"strata_prefix.{key}={rel_cut} must be less than the number of delta input items ({len(delta_items)})",
+                    f"strata_prefix.{key}",
+                )
+
+        full_input = list(parent.frozen_items) + list(delta_items)
+        abs_cut = len(parent.frozen_items) + rel_cut
+        effective_req = {
+            **req,
+            "instructions": eff_instructions,
+            "tools": eff_tools,
+            "input": full_input,
+            "strata_prefix": {"input_items": abs_cut},
+        }
+        delta_frozen = tuple(copy.deepcopy(delta_items[:rel_cut])) if (wants_store and rel_cut > 0) else ()
+        return PrefixResolution(
+            req=effective_req,
+            parent_id=prev_id,
+            parent_snapshot=parent,
+            frozen_cut=abs_cut if wants_store else None,
+            delta_frozen_items=delta_frozen,
+            strict_prefix=True,
+        )
+
+    wants_store = req.get("store") is True and store_on
+    spec = req.get("strata_prefix")
+    if wants_store and isinstance(spec, dict) and set(spec) in ({"input_items"}, {"messages"}):
+        _validate_strata_prefix_spec(spec)
+        key = "input_items" if "input_items" in spec else "messages"
+        cut = spec[key]
+        raw_input = req.get("input")
+        items = [{"type": "message", "role": "user", "content": raw_input}] if isinstance(raw_input, str) else raw_input
+        if isinstance(items, list) and 0 <= cut < len(items):
+            return PrefixResolution(
+                req=req,
+                parent_id=None,
+                parent_snapshot=None,
+                frozen_cut=cut,
+                delta_frozen_items=tuple(copy.deepcopy(items[:cut])),
+                strict_prefix=False,
+            )
+    return PrefixResolution(
+        req=req,
+        parent_id=None,
+        parent_snapshot=None,
+        frozen_cut=None,
+        delta_frozen_items=(),
+        strict_prefix=False,
+    )
+
+
+def build_prefix_snapshot(res: PrefixResolution, store: PrefixSnapshotStore | None, model: str) -> PrefixSnapshot | None:
+    """Build a candidate frozen-prefix snapshot when `res` opted into storage and it fits in `store`."""
+    if res.frozen_cut is None or store is None or not store.enabled:
+        return None
+    if res.parent_snapshot is not None:
+        frozen_items = (res.parent_snapshot.frozen_items if not res.delta_frozen_items
+                        else res.parent_snapshot.frozen_items + res.delta_frozen_items)
+        snap_instructions = res.parent_snapshot.instructions
+        snap_tools = res.parent_snapshot.tools
+    else:
+        frozen_items = res.delta_frozen_items
+        snap_instructions = copy.deepcopy(res.req.get("instructions"))
+        snap_tools = tuple(copy.deepcopy(res.req.get("tools") or []))
+    candidate = PrefixSnapshot(
+        response_id=new_id("resp"),
+        model=model,
+        instructions=snap_instructions,
+        tools=snap_tools,
+        frozen_items=frozen_items,
+        created_at=store.now(),
+    )
+    return candidate if store.can_fit(candidate) else None
+
+
+def check_request(req: dict, *, prefix_store_enabled: bool = False) -> None:
+    """What this server cannot do, refused before anything runs."""
+    prev_id = req.get("previous_response_id")
+    if prev_id is not None and prev_id != "":
+        if not prefix_store_enabled:
+            raise ResponsesError("this server keeps no responses (stateless): send the whole conversation in input "
+                                 "instead of previous_response_id", "previous_response_id", "unsupported_parameter")
+        if not isinstance(prev_id, str):
+            raise ResponsesError("previous_response_id must be a string", "previous_response_id")
+    store = req.get("store")
+    if store is not None and not isinstance(store, bool):
+        raise ResponsesError("store must be a boolean", "store")
     if req.get("conversation"):
         raise ResponsesError("this server keeps no conversations (stateless): send the whole conversation in input",
                              "conversation", "unsupported_parameter")
@@ -727,7 +1076,8 @@ class Assembler:
     answer is the `response` of the last event, so both modes are the same items."""
 
     def __init__(self, req: dict, model: str, prompt_tokens: int, names: dict, encrypted: bool,
-                 json_mode: bool = False):
+                 json_mode: bool = False, *, store: bool = False, previous_response_id: str | None = None,
+                 response_id: str | None = None):
         self.names, self.encrypted, self.json_mode = names, encrypted, json_mode
         self.prompt_tokens = prompt_tokens
         self.seq = 0
@@ -736,13 +1086,13 @@ class Assembler:
         self.called = False                          # a tool call was made: this turn is not the final answer
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
         self.response = {
-            "id": new_id("resp"), "object": "response", "created_at": int(time.time()), "status": "in_progress",
+            "id": response_id or new_id("resp"), "object": "response", "created_at": int(time.time()), "status": "in_progress",
             "background": False, "error": None, "incomplete_details": None,
             "instructions": req.get("instructions"), "max_output_tokens": req.get("max_output_tokens"),
             "model": model, "output": [], "parallel_tool_calls": req.get("parallel_tool_calls", True),
-            "previous_response_id": None,
+            "previous_response_id": previous_response_id,
             "reasoning": {"effort": reasoning.get("effort"), "summary": reasoning.get("summary")},
-            "store": False, "temperature": req.get("temperature"),
+            "store": bool(store), "temperature": req.get("temperature"),
             "text": req.get("text") if isinstance(req.get("text"), dict) else {"format": {"type": "text"}},
             "tool_choice": req.get("tool_choice", "auto"), "tools": req.get("tools") or [],
             "top_p": req.get("top_p"), "truncation": "disabled", "usage": None, "user": None,
