@@ -10,7 +10,10 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 
 #include <cstdint>
+#include <utility>
+#include <vector>
 
+namespace strata::core { struct SessionState; }
 namespace strata::prefill {
 
 // ---- hyper-connection (n_embd 2560, hc 4, hc_lr 320)
@@ -172,6 +175,31 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
 /// either.  Declared here for the CUDA build; the SYCL tree keeps its own recurrence and does not reference it.
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y,
                                int64_t T, void* stream);
+
+// ---- ReSink seam regeneration & lightweight QSA 4-token block eviction (opt-in via strata_evict)
+void gdn_resink_conv_pos0(const float* qkv, const float* conv_w, float* h, float eps, void* stream);
+void gdn_resink_prep_pos0(const float* h, float* gate, float* beta, const float* z, const float* gamma, float eps,
+                          void* stream);
+void gdn_resink_apply_pos0(uint16_t* y16, bool out_bf16, void* stream);
+void qsa_resink_save_v0(const float* v0_row, void* stream);
+void qsa_resink_apply_v0_out16(const float* q_full, uint16_t* out16, bool out_bf16, void* stream);
+void qsa_pin_resink_block(int64_t qsa_layer, float* idx_pooled, int64_t sink_block, void* stream);
+void qsa_cache_last_queries(int64_t qsa_layer, const float* q_idx, int64_t T, void* stream);
+
+namespace resink_evict_api {
+struct EvictStats {
+    int64_t vis_blocks_evicted = 0;
+    int64_t text_blocks_evicted = 0;
+    int64_t text_blocks_kept = 0;
+    int64_t phys_pages_freed = 0;
+};
+}  // namespace resink_evict_api
+
+resink_evict_api::EvictStats qsa_evict_zone_b(
+    strata::core::SessionState& ss, int evict_mode, int64_t l1_end_tok, int64_t win_start_tok,
+    int64_t read_from_tok, const std::vector<std::pair<int64_t, int64_t>>& stale_img_spans,
+    float keep_ratio, void* stream = nullptr);
+
 
 // ---- MoE
 /// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
