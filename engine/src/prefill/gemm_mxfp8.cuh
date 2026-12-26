@@ -282,13 +282,33 @@ struct ShapeKeyHash {
 struct CachedAlgo {
     bool ok = false;
     cublasLtMatmulAlgo_t algo{};
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t lA = nullptr;
+    cublasLtMatrixLayout_t lB = nullptr;
+    cublasLtMatrixLayout_t lC = nullptr;
 };
 
-struct CachedWeight {
+struct WeightKey {
     const void* src_ptr = nullptr;
     int type = -1;
     int64_t n = 0;
     int64_t k = 0;
+    bool operator==(const WeightKey& o) const {
+        return src_ptr == o.src_ptr && type == o.type && n == o.n && k == o.k;
+    }
+};
+
+struct WeightKeyHash {
+    size_t operator()(const WeightKey& w) const {
+        size_t h = (size_t) (uintptr_t) w.src_ptr * 11400714819323198485ull;
+        h ^= (size_t) (uint32_t) w.type * 2654435761u + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= (size_t) w.n * 2246822519u + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= (size_t) w.k * 3266489917u + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct CachedWeightVal {
     uint8_t* fp8 = nullptr;
     uint8_t* sf = nullptr;
 };
@@ -303,6 +323,17 @@ struct State {
     size_t x_fp8_cap = 0;
     uint8_t* x_sf = nullptr;
     size_t x_sf_cap = 0;
+
+    // Reusable activation MXFP8 cache across projections sharing the exact same X within an HC step
+    // (e.g. GDN attn_qkv+attn_gate, QSA q+k+v, FFN shexp gate+up). Cleared on invalidate_x().
+    bool x_valid = false;
+    bool tx_valid = false;
+    const uint16_t* last_x = nullptr;
+    bool last_x_bf16 = false;
+    int64_t last_x_T_al = 0;
+    int64_t last_x_T_rem = 0;
+    int64_t last_x_K = 0;
+    cudaStream_t last_x_s = nullptr;
 
     uint8_t* w_fp8 = nullptr;
     size_t w_fp8_cap = 0;
@@ -324,11 +355,29 @@ struct State {
     bool slab_tried = false;
 
     std::unordered_map<ShapeKey, CachedAlgo, ShapeKeyHash> algos;
-    std::vector<CachedWeight> wcache;
+    std::unordered_map<WeightKey, CachedWeightVal, WeightKeyHash> wcache;
     bool failed = false;
     bool logged = false;
 
+    void invalidate_x() {
+        x_valid = false;
+        tx_valid = false;
+        last_x = nullptr;
+    }
+
+    static void free_algo(CachedAlgo& ca) {
+        if (ca.lC) cublasLtMatrixLayoutDestroy(ca.lC);
+        if (ca.lB) cublasLtMatrixLayoutDestroy(ca.lB);
+        if (ca.lA) cublasLtMatrixLayoutDestroy(ca.lA);
+        if (ca.desc) cublasLtMatmulDescDestroy(ca.desc);
+        ca.lC = ca.lB = ca.lA = nullptr;
+        ca.desc = nullptr;
+        ca.ok = false;
+    }
+
     ~State() {
+        for (auto& kv : algos) free_algo(kv.second);
+        algos.clear();
         if (slab) cudaFree(slab);
         if (x_fp8) cudaFree(x_fp8);
         if (x_sf) cudaFree(x_sf);
@@ -439,14 +488,11 @@ struct State {
 
     bool find_cached(const void* src_ptr, int type, int64_t N, int64_t K, uint8_t*& out_fp8, uint8_t*& out_sf) const {
         if (src_ptr == nullptr) return false;
-        for (const auto& e : wcache) {
-            if (e.src_ptr == src_ptr && e.type == type && e.n == N && e.k == K) {
-                out_fp8 = e.fp8;
-                out_sf = e.sf;
-                return true;
-            }
-        }
-        return false;
+        const auto it = wcache.find(WeightKey{src_ptr, type, N, K});
+        if (it == wcache.end()) return false;
+        out_fp8 = it->second.fp8;
+        out_sf = it->second.sf;
+        return true;
     }
 
     bool alloc_from_slab(size_t fp8_bytes, size_t sf_bytes, uint8_t*& p_fp8, uint8_t*& p_sf) {
@@ -463,44 +509,38 @@ struct State {
     bool matmul_fp8(const uint8_t* dW_fp8, const uint8_t* dSW, const uint8_t* dX_fp8, const uint8_t* dSX,
                     float* Y, int M, int N_tok, int K, int ldc, float beta, cudaStream_t s) {
         if (failed || lt == nullptr) return false;
-        cublasLtMatmulDesc_t desc = nullptr;
-        cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr;
-        cublasStatus_t st = cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-        if (st != CUBLAS_STATUS_SUCCESS) return false;
-
-        const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-        const cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-        const void* pSA = dSW;
-        const void* pSB = dSX;
-        st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-        if (st == CUBLAS_STATUS_SUCCESS)
-            st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-        if (st == CUBLAS_STATUS_SUCCESS)
-            st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
-        if (st == CUBLAS_STATUS_SUCCESS)
-            st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
-        if (st == CUBLAS_STATUS_SUCCESS)
-            st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &pSA, sizeof(pSA));
-        if (st == CUBLAS_STATUS_SUCCESS)
-            st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &pSB, sizeof(pSB));
-
-        if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&lA, CUDA_R_8F_E4M3, K, M, K);
-        if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&lB, CUDA_R_8F_E4M3, K, N_tok, K);
-        if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&lC, CUDA_R_32F, M, N_tok, ldc);
-
-        bool ok = false;
-        if (st == CUBLAS_STATUS_SUCCESS) {
-            const ShapeKey key{M, N_tok, K, ldc};
-            auto it = algos.find(key);
-            if (it == algos.end()) {
-                CachedAlgo ca{};
+        const ShapeKey key{M, N_tok, K, ldc};
+        auto it = algos.find(key);
+        if (it == algos.end()) {
+            CachedAlgo ca{};
+            const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+            const cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+            const void* pSA = dSW;
+            const void* pSB = dSX;
+            cublasStatus_t st = cublasLtMatmulDescCreate(&ca.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+            if (st == CUBLAS_STATUS_SUCCESS)
+                st = cublasLtMatmulDescSetAttribute(ca.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+            if (st == CUBLAS_STATUS_SUCCESS)
+                st = cublasLtMatmulDescSetAttribute(ca.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+            if (st == CUBLAS_STATUS_SUCCESS)
+                st = cublasLtMatmulDescSetAttribute(ca.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
+            if (st == CUBLAS_STATUS_SUCCESS)
+                st = cublasLtMatmulDescSetAttribute(ca.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
+            if (st == CUBLAS_STATUS_SUCCESS)
+                st = cublasLtMatmulDescSetAttribute(ca.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &pSA, sizeof(pSA));
+            if (st == CUBLAS_STATUS_SUCCESS)
+                st = cublasLtMatmulDescSetAttribute(ca.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &pSB, sizeof(pSB));
+            if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&ca.lA, CUDA_R_8F_E4M3, K, M, K);
+            if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&ca.lB, CUDA_R_8F_E4M3, K, N_tok, K);
+            if (st == CUBLAS_STATUS_SUCCESS) st = cublasLtMatrixLayoutCreate(&ca.lC, CUDA_R_32F, M, N_tok, ldc);
+            if (st == CUBLAS_STATUS_SUCCESS) {
                 cublasLtMatmulPreference_t pref = nullptr;
                 if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
                     cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
                                                          sizeof(ws_bytes));
                     cublasLtMatmulHeuristicResult_t hr{};
                     int nres = 0;
-                    if (cublasLtMatmulAlgoGetHeuristic(lt, desc, lA, lB, lC, lC, pref, 1, &hr, &nres) ==
+                    if (cublasLtMatmulAlgoGetHeuristic(lt, ca.desc, ca.lA, ca.lB, ca.lC, ca.lC, pref, 1, &hr, &nres) ==
                             CUBLAS_STATUS_SUCCESS &&
                         nres > 0) {
                         ca.ok = true;
@@ -508,20 +548,24 @@ struct State {
                     }
                     cublasLtMatmulPreferenceDestroy(pref);
                 }
-                it = algos.emplace(key, ca).first;
             }
-            if (it->second.ok) {
-                const float alpha = 1.0f;
-                const cublasStatus_t ms = cublasLtMatmul(lt, desc, &alpha, dW_fp8, lA, dX_fp8, lB, &beta, Y, lC, Y, lC,
-                                                         &it->second.algo, ws, ws_bytes, s);
-                ok = (ms == CUBLAS_STATUS_SUCCESS);
-            }
+            if (!ca.ok) free_algo(ca);
+            it = algos.emplace(key, ca).first;
         }
-        if (lC) cublasLtMatrixLayoutDestroy(lC);
-        if (lB) cublasLtMatrixLayoutDestroy(lB);
-        if (lA) cublasLtMatrixLayoutDestroy(lA);
-        if (desc) cublasLtMatmulDescDestroy(desc);
-        return ok;
+        CachedAlgo& ca = it->second;
+        if (!ca.ok) return false;
+        const void* pSA = dSW;
+        const void* pSB = dSX;
+        if (cublasLtMatmulDescSetAttribute(ca.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &pSA, sizeof(pSA)) !=
+                CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(ca.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &pSB, sizeof(pSB)) !=
+                CUBLAS_STATUS_SUCCESS) {
+            return false;
+        }
+        const float alpha = 1.0f;
+        const cublasStatus_t ms = cublasLtMatmul(lt, ca.desc, &alpha, dW_fp8, ca.lA, dX_fp8, ca.lB, &beta, Y, ca.lC, Y,
+                                                 ca.lC, &ca.algo, ws, ws_bytes, s);
+        return ms == CUBLAS_STATUS_SUCCESS;
     }
 
     bool run_16(const uint16_t* X, bool x_is_bf16, const void* w_key, int w_type, const uint16_t* w16_ready,
@@ -564,11 +608,31 @@ struct State {
         const int t_pad = (int) ((T_al + 127) & ~127);
         const int n_pad = (int) ((N + 127) & ~127);
 
-        if (!grow_buf(x_fp8, x_fp8_cap, (size_t) T_al * (size_t) K) ||
-            !grow_buf(x_sf, x_sf_cap, (size_t) t_pad * (size_t) kb_pad)) {
-            return false;
+        static const bool xcache_on = [] {
+            const char* v = std::getenv("STRATA_PF_MXFP8_XCACHE");
+            return v == nullptr || v[0] != '0';
+        }();
+        const bool x_hit = xcache_on && x_valid && last_x == X && last_x_bf16 == x_is_bf16 &&
+                           last_x_T_al == T_al && last_x_K == K && last_x_s == s;
+        if (!x_hit) {
+            if (!grow_buf(x_fp8, x_fp8_cap, (size_t) T_al * (size_t) K) ||
+                !grow_buf(x_sf, x_sf_cap, (size_t) t_pad * (size_t) kb_pad)) {
+                invalidate_x();
+                return false;
+            }
+            if (!quantize_16(X, x_is_bf16, (int) T_al, (int) T_al, (int) K, x_fp8, x_sf, s)) {
+                invalidate_x();
+                return false;
+            }
+            x_valid = xcache_on;
+            tx_valid = false;
+            last_x = X;
+            last_x_bf16 = x_is_bf16;
+            last_x_T_al = T_al;
+            last_x_T_rem = T_rem;
+            last_x_K = K;
+            last_x_s = s;
         }
-        if (!quantize_16(X, x_is_bf16, (int) T_al, (int) T_al, (int) K, x_fp8, x_sf, s)) return false;
 
         if (!hit) {
             const size_t fp8_bytes = (size_t) N * (size_t) K;
@@ -592,18 +656,27 @@ struct State {
                 if (cached) slab_used = slab_mark;
                 return false;
             }
-            if (cached) wcache.push_back({w_key, w_type, N, K, p_wfp8, p_wsf});
+            if (cached) wcache.emplace(WeightKey{w_key, w_type, N, K}, CachedWeightVal{p_wfp8, p_wsf});
         }
 
         // Compute T_rem (1..15) tail into scratch ty_buf BEFORE mutating Y so any OOM/heuristic failure falls back cleanly even when beta != 0.
         float* ty_f = nullptr;
         if (T_rem > 0) {
+            const bool tx_hit = x_hit && tx_valid && last_x_T_rem == T_rem;
             if (!grow_buf(tx_fp8, tx_fp8_cap, (size_t) 16 * (size_t) K) ||
                 !grow_buf(tx_sf, tx_sf_cap, (size_t) 128 * (size_t) kb_pad) ||
                 !grow_buf(ty_buf, ty_buf_cap, (size_t) 16 * (size_t) N * sizeof(float))) {
+                tx_valid = false;
                 return false;
             }
-            if (!quantize_16(X + T_al * K, x_is_bf16, (int) T_rem, 16, (int) K, tx_fp8, tx_sf, s)) return false;
+            if (!tx_hit) {
+                if (!quantize_16(X + T_al * K, x_is_bf16, (int) T_rem, 16, (int) K, tx_fp8, tx_sf, s)) {
+                    tx_valid = false;
+                    return false;
+                }
+                tx_valid = xcache_on;
+                last_x_T_rem = T_rem;
+            }
             ty_f = reinterpret_cast<float*>(ty_buf);
             if (!matmul_fp8(p_wfp8, p_wsf, tx_fp8, tx_sf, ty_f, (int) N, 16, (int) K, (int) N, 0.0f, s)) return false;
         }
@@ -663,7 +736,7 @@ struct State {
                 if (cached) slab_used = slab_mark;
                 return false;
             }
-            if (cached) wcache.push_back({w_key, -2, N, K, p_wfp8, p_wsf});
+            if (cached) wcache.emplace(WeightKey{w_key, -2, N, K}, CachedWeightVal{p_wfp8, p_wsf});
         }
 
         // Compute T_rem (1..15) tail into scratch ty_buf BEFORE mutating Y so any OOM/heuristic failure falls back cleanly even when beta != 0.

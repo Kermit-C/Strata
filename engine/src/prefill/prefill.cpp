@@ -5972,9 +5972,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                 }
                 normed = false;
-#ifdef STRATA_RTX30_CUDA
+#if defined(STRATA_RTX30_CUDA) || (!defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8))
                 m.gemm.invalidate_x_cache();   // New HC read (m.xn16 / m.lo16): invalidate any prior half's quantized X cache
-#endif  // STRATA_RTX30_CUDA
+#endif
                 pt.mark(kPfHcDown, cs);   // STRATA_PREFILL_TIMING: the hyper-connection read's parts on their own lines (norm stays on "hc read")
                 bool hcd = false;
                 bool hdown = false;
@@ -6162,9 +6162,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     core::NativeDense::hc_bf16_release(m.cs, 0, 0);
                     core::NativeDense::hc_bf16_release(m.cs, 1, 0);
                 }
-#ifdef STRATA_RTX30_CUDA
+#if defined(STRATA_RTX30_CUDA) || (!defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8))
                 m.gemm.invalidate_x_cache();   // New HC step output (m.mixed_h / m.mixed_bf): never share across mixer vs FFN HC steps!
-#endif  // STRATA_RTX30_CUDA
+#endif
 #if defined(STRATA_HAVE_DFLASH2)
 #ifdef STRATA_WITH_LOOP
                 if (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0 &&
@@ -11439,9 +11439,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, cs, m.xn16_lo);
                     else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
                     normed = false;
-#ifdef STRATA_RTX30_CUDA
+#if defined(STRATA_RTX30_CUDA) || (!defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8))
                     m.gemm.invalidate_x_cache();
-#endif  // STRATA_RTX30_CUDA
+#endif
                     if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs)) return false;
                     gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
                     if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
@@ -11453,9 +11453,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         core::NativeDense::hc_bf16_release(cs, 0, 0);
                         core::NativeDense::hc_bf16_release(cs, 1, 0);
                     }
-#ifdef STRATA_RTX30_CUDA
+#if defined(STRATA_RTX30_CUDA) || (!defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8))
                     m.gemm.invalidate_x_cache();
-#endif  // STRATA_RTX30_CUDA
+#endif
 #if defined(STRATA_HAVE_DFLASH2)
                     if (tap_on && tap_block_ && half == 0 && tap_slot[(size_t) l] >= 0) {
                         const int64_t lo = std::min<int64_t>(T, std::max<int64_t>(0, tap_s0 - t0));

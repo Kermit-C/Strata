@@ -921,24 +921,31 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     return true;
 }
 
-#ifdef STRATA_RTX30_CUDA
+#if defined(STRATA_RTX30_CUDA) || (!defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8))
 void Gemm::invalidate_x_cache() {
+#ifdef STRATA_RTX30_CUDA
     ++x_epoch_;
     q81_x_ = nullptr;
+#endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
+    if (mxfp8_state_) {
+        static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_)->invalidate_x();
+    }
+#ifdef STRATA_RTX30_CUDA
     if (ampere_i8_state_) {
         static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_)->invalidate_x();
     }
 #endif
+#endif
 }
+#endif
 
-#endif  // STRATA_RTX30_CUDA
 void Gemm::set_stream(void* stream, void* side_override) {
     stream_ = stream;
     side_stream_override_ = side_override;
-#ifdef STRATA_RTX30_CUDA
+#if defined(STRATA_RTX30_CUDA) || (!defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8))
     invalidate_x_cache();
-#endif  // STRATA_RTX30_CUDA
+#endif
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     if (handle_ != nullptr) {
         auto h = (cublasHandle_t) handle_;
@@ -954,9 +961,9 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     scratch_elems_ = scratch_elems;
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
-#ifdef STRATA_RTX30_CUDA
+#if defined(STRATA_RTX30_CUDA) || (!defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8))
     invalidate_x_cache();
-#endif  // STRATA_RTX30_CUDA
+#endif
     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (hipblaslt_state_) {

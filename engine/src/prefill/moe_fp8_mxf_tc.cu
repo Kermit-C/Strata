@@ -250,6 +250,57 @@ __device__ __forceinline__ uint4 ld_u4_unaligned(const uint8_t* p) {
     return make_uint4(ld32_g(p), ld32_g(p + 4), ld32_g(p + 8), ld32_g(p + 12));
 }
 
+// Fast 16-byte global read for 2-byte-aligned blocks (e.g. block_q6_K, 210 bytes):
+// uses 1x LDG.128 when 16B-aligned, 4x LDG.32 when 4B-aligned, else 5 loads (u16 + 3x u32 + u16) vs 8x u16.
+__device__ __forceinline__ uint4 ld_u4_a2(const uint8_t* p) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    if ((a & 15u) == 0u) return __ldg(reinterpret_cast<const uint4*>(p));
+    if ((a & 3u) == 0u) {
+        const uint32_t* q = reinterpret_cast<const uint32_t*>(p);
+        return make_uint4(__ldg(q + 0), __ldg(q + 1), __ldg(q + 2), __ldg(q + 3));
+    }
+    const uint32_t h0 = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p));
+    const uint32_t w0 = __ldg(reinterpret_cast<const uint32_t*>(p + 2));
+    const uint32_t w1 = __ldg(reinterpret_cast<const uint32_t*>(p + 6));
+    const uint32_t w2 = __ldg(reinterpret_cast<const uint32_t*>(p + 10));
+    const uint32_t h1 = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p + 14));
+    return make_uint4(h0 | (w0 << 16), (w0 >> 16) | (w1 << 16), (w1 >> 16) | (w2 << 16), (w2 >> 16) | (h1 << 16));
+}
+
+__device__ __forceinline__ void decode_q6k_regs(uint16_t d16, int8_t s0, int8_t s1,
+                                                uint4 ql0, uint4 ql1, uint4 qh0, uint4 qh1, int ib,
+                                                uint4& q0, uint4& q1, uint8_t& sc_out) {
+    const float d = __half2float(__ushort_as_half(d16));
+    const float d0 = d * (float) s0;
+    const float d1 = d * (float) s1;
+    float inv = 0.0f;
+    amax_to_ue8m0(32.0f * fmaxf(fabsf(d0), fabsf(d1)), sc_out, inv);
+    const int lo_shift = 4 * ((ib >> 1) & 1);
+    const int hi_shift = 2 * (ib & 3);
+    const uint32_t ql_arr[8] = {ql0.x, ql0.y, ql0.z, ql0.w, ql1.x, ql1.y, ql1.z, ql1.w};
+    const uint32_t qh_arr[8] = {qh0.x, qh0.y, qh0.z, qh0.w, qh1.x, qh1.y, qh1.z, qh1.w};
+    uint32_t out[8];
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const float ds = (half ? d1 : d0) * inv;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t l = ql_arr[4 * half + k];
+            const uint32_t h = qh_arr[4 * half + k];
+            float v[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int q = (int) ((l >> (8 * j + lo_shift)) & 15u) |
+                              (int) (((h >> (8 * j + hi_shift)) & 3u) << 4);
+                v[j] = ds * (float) (q - 32);
+            }
+            out[4 * half + k] = pack_e4m3x4(v[0], v[1], v[2], v[3]);
+        }
+    }
+    q0 = make_uint4(out[0], out[1], out[2], out[3]);
+    q1 = make_uint4(out[4], out[5], out[6], out[7]);
+}
+
 // Expand 4 sign bits (in bits 0..3) into bit 7 of each byte: bit j -> 0x80 << (8*j) (branchless E4M3 negate mask!).
 __device__ __forceinline__ uint32_t sign4_to_e4m3_mask(uint32_t s4) {
     return ((s4 & 1u) << 7) | ((s4 & 2u) << 14) | ((s4 & 4u) << 21) | ((s4 & 8u) << 28);
@@ -1182,8 +1233,11 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_v3_kernel(Batch b, NativeGeo
     constexpr int NFB = ROWS_N / WR3;
     constexpr size_t ACT_ROW_BYTES = GU ? X_ROW_BYTES : H_ROW_BYTES;
     constexpr bool FAST_K45 = (WT == T_Q4_K || WT == T_Q5_K);
+    constexpr bool FAST_K6 = (WT == T_Q6_K);
     constexpr bool FAST_IQ4XS = (WT == T_IQ4_XS);
     constexpr size_t BS_K45 = (WT == T_Q4_K) ? 144u : 176u;
+    constexpr size_t BS_K6 = 210u;
+    static_assert(sizeof(block_q6_K) == BS_K6, "block_q6_K size");
 
     static_assert((size_t) (NT / 32) * kDownEpBytes <= (size_t) (2 * WR3 * W_STRIDE3),
                   "down epilogue staging must fit inside s_wqs (never overwriting s_grid)");
@@ -1303,6 +1357,21 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_v3_kernel(Batch b, NativeGeo
                                               __shfl_xor_sync(0xffffffffu, r_my.w, 1));
                 decode_q5k_regs(hdr, dec_sb ? r_qho : r_qh, dec_sb ? r_qh : r_qho,
                                 dec_sb ? r_ot : r_my, dec_sb ? r_my : r_ot, dec_sb, q0, q1, scv);
+            } else if constexpr (FAST_K6) {
+                const uint4 ql0 = ld_u4_a2(my_wrow + 32 * dec_sb);
+                const uint4 ql1 = ld_u4_a2(my_wrow + 32 * dec_sb + 16);
+                const uint4 qh_my = ld_u4_a2(my_wrow + 128 + 16 * dec_sb);
+                const uint32_t dsc_my = dec_sb ? (uint32_t) ld16_g(my_wrow + 208) : ld32_g(my_wrow + 192);
+                const uint4 qh_ot = make_uint4(__shfl_xor_sync(0xffffffffu, qh_my.x, 1),
+                                               __shfl_xor_sync(0xffffffffu, qh_my.y, 1),
+                                               __shfl_xor_sync(0xffffffffu, qh_my.z, 1),
+                                               __shfl_xor_sync(0xffffffffu, qh_my.w, 1));
+                const uint32_t dsc_ot = __shfl_xor_sync(0xffffffffu, dsc_my, 1);
+                const uint32_t sc4 = dec_sb ? dsc_ot : dsc_my;
+                const uint16_t d16 = (uint16_t) (dec_sb ? dsc_my : dsc_ot);
+                decode_q6k_regs(d16, (int8_t) ((sc4 >> (16 * dec_sb)) & 0xFFu),
+                                (int8_t) ((sc4 >> (16 * dec_sb + 8)) & 0xFFu),
+                                ql0, ql1, dec_sb ? qh_ot : qh_my, dec_sb ? qh_my : qh_ot, dec_sb, q0, q1, scv);
             } else {
                 decode_block32_mxfp8<WT>(my_wrow, dec_sb, s_grid, q0, q1, scv);
             }
@@ -1348,6 +1417,16 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_v3_kernel(Batch b, NativeGeo
                         if constexpr (WT == T_Q5_K) r_qh = ld_u4_unaligned(bp + 16 + 16 * dec_sb);
                         r_my = ld_u4_unaligned(bp + qs_off);
                     }
+                }
+            } else if constexpr (FAST_K6) {
+                if (st + 1 < NS) {
+                    const uint8_t* bp = my_wrow + (size_t) ((st + 1) >> 2) * BS_K6;
+                    ib_n = ((st + 1) & 3) * 2 + dec_sb;
+                    const int ib_hi = ib_n >> 2;
+                    r_hdr = ld_u4_a2(bp + 64 * ib_hi + 32 * dec_sb);
+                    r_my = ld_u4_a2(bp + 64 * ib_hi + 32 * dec_sb + 16);
+                    r_qh = ld_u4_a2(bp + 128 + 32 * ib_hi + 16 * dec_sb);
+                    pf_iq4_d_ls = dec_sb ? (uint32_t) ld16_g(bp + 208) : ld32_g(bp + 192 + 2 * ib_n);
                 }
             } else if constexpr (FAST_IQ4XS) {
                 if (st + 1 < NS) {
@@ -1400,6 +1479,17 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_v3_kernel(Batch b, NativeGeo
                                                   __shfl_xor_sync(0xffffffffu, r_my.w, 1));
                     decode_q5k_regs(r_hdr, dec_sb ? r_qho : r_qh, dec_sb ? r_qh : r_qho,
                                     dec_sb ? r_ot : r_my, dec_sb ? r_my : r_ot, ib_n, q0, q1, scv);
+                } else if constexpr (FAST_K6) {
+                    const uint4 qh_ot = make_uint4(__shfl_xor_sync(0xffffffffu, r_qh.x, 1),
+                                                   __shfl_xor_sync(0xffffffffu, r_qh.y, 1),
+                                                   __shfl_xor_sync(0xffffffffu, r_qh.z, 1),
+                                                   __shfl_xor_sync(0xffffffffu, r_qh.w, 1));
+                    const uint32_t dsc_ot = __shfl_xor_sync(0xffffffffu, pf_iq4_d_ls, 1);
+                    const uint32_t sc4 = dec_sb ? dsc_ot : pf_iq4_d_ls;
+                    const uint16_t d16 = (uint16_t) (dec_sb ? pf_iq4_d_ls : dsc_ot);
+                    decode_q6k_regs(d16, (int8_t) ((sc4 >> (16 * dec_sb)) & 0xFFu),
+                                    (int8_t) ((sc4 >> (16 * dec_sb + 8)) & 0xFFu),
+                                    r_hdr, r_my, dec_sb ? qh_ot : r_qh, dec_sb ? r_qh : qh_ot, ib_n, q0, q1, scv);
                 } else if constexpr (FAST_IQ4XS) {
                     decode_iq4xs_pf(pf_iq4_d_ls, pf_iq4_qs, s_grid, q0, q1, scv);
                 } else {

@@ -106,11 +106,11 @@ public:
     void* stream() const { return stream_; }
     /// Redirect compute and optional dequant side stream when switching into a Green Context (#8962).
     void set_stream(void* stream, void* side_override = nullptr);
-#ifdef STRATA_RTX30_CUDA
-    /// Invalidate cached quantized activation buffer (e.g., Ampere sm_86 shared X_i8 / Q8_1 reuse).
+#if defined(STRATA_RTX30_CUDA) || (!defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8))
+    /// Invalidate cached quantized activation buffer (Ampere sm_86 shared X_i8 / Q8_1 and Blackwell sm_120 MXFP8 X cache).
     /// Must be called at every hyper-connection step boundary so activations are never reused across HC steps.
     void invalidate_x_cache();
-#endif  // STRATA_RTX30_CUDA
+#endif
 
 private:
     void* handle_ = nullptr;
