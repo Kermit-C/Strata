@@ -23,6 +23,8 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -949,10 +951,126 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     return true;
 }
 
+namespace {
+// STRATA_PLE_MT=1 (opt-in, default OFF): parallelize PleTable::gather_raw_iq4nl (and reuse a persistent pool +
+// software prefetch in copy_raw_rows) across up to 8 worker threads so large IQ4_NL/Q8_0/BF16 PLE tables do not
+// serialize 24K+ random DRAM/TLB misses on one core. Produces the exact same bytes (0-ULP identical).
+bool ple_mt_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PLE_MT");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+class PleGatherPool {
+public:
+    explicit PleGatherPool(unsigned total_threads) : n_workers_(total_threads > 1 ? total_threads - 1 : 0) {
+        workers_.reserve(n_workers_);
+        for (unsigned tid = 1; tid <= n_workers_; ++tid) {
+            workers_.emplace_back([this, tid] {
+                uint64_t seen = 0;
+                for (;;) {
+                    std::function<void(unsigned, unsigned)> fn;
+                    unsigned nthr = 1;
+                    {
+                        std::unique_lock<std::mutex> lk(mu_);
+                        cv_start_.wait(lk, [&] { return gen_ != seen; });
+                        seen = gen_;
+                        fn = fn_;
+                        nthr = active_thr_;
+                    }
+                    if (fn && tid < nthr) fn(tid, nthr);
+                    if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        cv_done_.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    void run(unsigned want_thr, const std::function<void(unsigned, unsigned)>& fn) {
+        const unsigned nthr = std::min<unsigned>(want_thr, n_workers_ + 1);
+        if (nthr <= 1) {
+            fn(0, 1);
+            return;
+        }
+        std::lock_guard<std::mutex> run_lk(run_mu_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = fn;
+            active_thr_ = nthr;
+            remaining_.store((int) n_workers_, std::memory_order_release);
+            ++gen_;
+        }
+        cv_start_.notify_all();
+        fn(0, nthr);
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&] { return remaining_.load(std::memory_order_acquire) == 0; });
+        fn_ = nullptr;
+    }
+
+private:
+    unsigned n_workers_ = 0;
+    std::mutex run_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    uint64_t gen_ = 0;
+    unsigned active_thr_ = 1;
+    std::function<void(unsigned, unsigned)> fn_;
+    std::atomic<int> remaining_{0};
+    std::vector<std::thread> workers_;
+};
+
+PleGatherPool& ple_gather_pool() {
+    static PleGatherPool* pool = [] {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned want = hw > 1 ? std::min<unsigned>(8u, hw) : 1u;
+        return new PleGatherPool(want);
+    }();
+    return *pool;
+}
+}  // namespace
+
 bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (ple_mt_on()) {
+        const uint8_t* data = impl_->data;
+        const uint64_t n_rows = impl_->n_rows;
+        auto copy_range = [&](size_t lo, size_t hi) {
+            constexpr size_t kPf = 16;
+            for (size_t i = lo; i < hi; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+                if (i + kPf < hi && rows[i + kPf] < n_rows)
+                    __builtin_prefetch(data + (size_t) rows[i + kPf] * PLE_ROW_BYTES, 0, 0);
+#endif
+                uint8_t* o = out + i * PLE_ROW_BYTES;
+                if (rows[i] >= n_rows) {
+                    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+                        uint8_t* blk = o + (size_t) b * 18;
+                        std::memset(blk, 0, 2);
+                        std::memset(blk + 2, 0x88, 16);
+                    }
+                } else {
+                    std::memcpy(o, data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
+                }
+            }
+        };
+        if (n >= 1024) {
+            const unsigned want = std::min<unsigned>(8u, (unsigned) ((n + 255) / 256));
+            ple_gather_pool().run(want, [&](unsigned tid, unsigned nthr) {
+                copy_range((n * tid) / nthr, (n * (tid + 1u)) / nthr);
+            });
+        } else {
+            copy_range(0, n);
+        }
+        impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
+        return true;
+    }
     for (size_t i = 0; i < n; ++i) {
         uint8_t* o = out + i * PLE_ROW_BYTES;
         if (rows[i] >= impl_->n_rows) {
@@ -1061,12 +1179,24 @@ namespace {
 // Q8_0 blocks and all-zero BF16 values both decode to +0.0f, matching read_row).  Large batches copy on up to 8 threads.
 void copy_raw_rows(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32_t* rows, size_t n, uint8_t* out) {
     auto copy_range = [&](size_t lo, size_t hi) {
+        constexpr size_t kPf = 16;
         for (size_t i = lo; i < hi; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (ple_mt_on() && i + kPf < hi && rows[i + kPf] < n_rows)
+                __builtin_prefetch(data + (size_t) rows[i + kPf] * rb, 0, 0);
+#endif
             uint8_t* o = out + i * rb;
             if (rows[i] >= n_rows) std::memset(o, 0, rb);
             else std::memcpy(o, data + (size_t) rows[i] * rb, rb);
         }
     };
+    if (ple_mt_on() && n >= 1024) {
+        const unsigned want = std::min<unsigned>(8u, (unsigned) ((n + 255) / 256));
+        ple_gather_pool().run(want, [&](unsigned tid, unsigned nthr) {
+            copy_range((n * tid) / nthr, (n * (tid + 1u)) / nthr);
+        });
+        return;
+    }
     const unsigned max_thr = std::thread::hardware_concurrency();
     const unsigned n_thr = (n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
     if (n_thr > 1u) {

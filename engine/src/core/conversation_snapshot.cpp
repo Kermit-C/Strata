@@ -278,6 +278,168 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     return false;
 }
 
+// STRATA_PARK_FAST_SYNC=1 (opt-in, default OFF, CUDA only): when STRATA_PARK_ASYNC cannot stage in VRAM (e.g. tight
+// 32 GiB card at 64K-200K context), avoid zero-filling the destination host segments before overwriting them and
+// double-buffer synchronous D2H / H2D copies through two pinned 4 MiB staging buffers (0 VRAM) to run at PCIe DMA
+// speed instead of pageable cudaMemcpy (~5 GB/s -> 20-35 GB/s). Bit-identical bytes.
+bool park_fast_sync_on() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PARK_FAST_SYNC");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+#endif
+}
+
+struct HostCopySpan {
+    uint8_t* dst;
+    const uint8_t* src;
+    size_t n;
+};
+void parallel_host_memcpy(const std::vector<HostCopySpan>& spans);
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+struct SyncPinnedStage {
+    static constexpr size_t kPiece = (size_t) 4 << 20;
+    std::mutex mu;
+    void* host[2] = {nullptr, nullptr};
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ev[2] = {nullptr, nullptr};
+    int dev = -1;
+
+    bool ensure(int cur_dev) {
+        if (stream != nullptr && dev == cur_dev && host[0] != nullptr && host[1] != nullptr) return true;
+        if (stream != nullptr) {
+            const int prev = cur_dev;
+            (void) cudaSetDevice(dev);
+            if (ev[0]) (void) cudaEventDestroy(ev[0]);
+            if (ev[1]) (void) cudaEventDestroy(ev[1]);
+            (void) cudaStreamDestroy(stream);
+            if (host[0]) (void) cudaFreeHost(host[0]);
+            if (host[1]) (void) cudaFreeHost(host[1]);
+            (void) cudaSetDevice(prev);
+            ev[0] = ev[1] = nullptr;
+            stream = nullptr;
+            host[0] = host[1] = nullptr;
+        }
+        dev = cur_dev;
+        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) != cudaSuccess ||
+            cudaMallocHost(&host[0], kPiece) != cudaSuccess ||
+            cudaMallocHost(&host[1], kPiece) != cudaSuccess) {
+            if (ev[0]) (void) cudaEventDestroy(ev[0]);
+            if (ev[1]) (void) cudaEventDestroy(ev[1]);
+            if (stream) (void) cudaStreamDestroy(stream);
+            if (host[0]) (void) cudaFreeHost(host[0]);
+            if (host[1]) (void) cudaFreeHost(host[1]);
+            ev[0] = ev[1] = nullptr;
+            stream = nullptr;
+            host[0] = host[1] = nullptr;
+            (void) cudaGetLastError();
+            return false;
+        }
+        return true;
+    }
+};
+SyncPinnedStage& sync_pinned_stage() { static SyncPinnedStage* s = new SyncPinnedStage(); return *s; }
+
+bool transfer_fast_d2h(uint8_t* host_dst, const uint8_t* dev_src, size_t n, std::string& error) {
+    if (!n) return true;
+    if (!host_dst || !dev_src) { error = "conversation snapshot: missing state buffer"; return false; }
+    if (n < (256u << 10)) return transfer(host_dst, dev_src, n, error);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return transfer(host_dst, dev_src, n, error); }
+    SyncPinnedStage& st = sync_pinned_stage();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!st.ensure(dev)) return transfer(host_dst, dev_src, n, error);
+    cudaError_t e = cudaSuccess;
+    uint8_t* held_dst[2] = {nullptr, nullptr};
+    size_t held_n[2] = {0, 0};
+    int b = 0;
+    auto land = [&](int k) {
+        if (held_dst[k] == nullptr || e != cudaSuccess) return;
+        e = cudaEventSynchronize(st.ev[k]);
+        if (e == cudaSuccess) {
+            if (held_n[k] >= (1u << 20)) {
+                // Split across HostCopyPool so even fresh non-segpool pages fault & copy in parallel across 8 cores
+                const size_t piece = (held_n[k] + 7u) / 8u;
+                std::vector<HostCopySpan> spans;
+                spans.reserve(8);
+                for (size_t s0 = 0; s0 < held_n[k]; s0 += piece) {
+                    const size_t sn = std::min(piece, held_n[k] - s0);
+                    spans.push_back({held_dst[k] + s0, static_cast<const uint8_t*>(st.host[k]) + s0, sn});
+                }
+                parallel_host_memcpy(spans);
+            } else {
+                std::memcpy(held_dst[k], st.host[k], held_n[k]);
+            }
+        }
+        held_dst[k] = nullptr;
+        held_n[k] = 0;
+    };
+    for (size_t off = 0; e == cudaSuccess && off < n; off += SyncPinnedStage::kPiece) {
+        const size_t chunk = std::min(SyncPinnedStage::kPiece, n - off);
+        land(b);
+        if (e == cudaSuccess) e = cudaMemcpyAsync(st.host[b], dev_src + off, chunk, cudaMemcpyDeviceToHost, st.stream);
+        if (e == cudaSuccess) e = cudaEventRecord(st.ev[b], st.stream);
+        if (e == cudaSuccess) { held_dst[b] = host_dst + off; held_n[b] = chunk; }
+        b ^= 1;
+    }
+    land(b);
+    land(b ^ 1);
+    if (e != cudaSuccess) {
+        error = std::string("conversation snapshot fast d2h: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+bool transfer_fast_h2d(uint8_t* dev_dst, const uint8_t* host_src, size_t n, std::string& error) {
+    if (!n) return true;
+    if (!dev_dst || !host_src) { error = "conversation snapshot: missing state buffer"; return false; }
+    if (n < (256u << 10)) return transfer(dev_dst, host_src, n, error);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return transfer(dev_dst, host_src, n, error); }
+    SyncPinnedStage& st = sync_pinned_stage();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!st.ensure(dev)) return transfer(dev_dst, host_src, n, error);
+    cudaError_t e = cudaSuccess;
+    bool busy[2] = {false, false};
+    int b = 0;
+    for (size_t off = 0; e == cudaSuccess && off < n; off += SyncPinnedStage::kPiece) {
+        const size_t chunk = std::min(SyncPinnedStage::kPiece, n - off);
+        if (busy[b]) {
+            e = cudaEventSynchronize(st.ev[b]);
+            busy[b] = false;
+        }
+        if (e == cudaSuccess) {
+            std::memcpy(st.host[b], host_src + off, chunk);
+            e = cudaMemcpyAsync(dev_dst + off, st.host[b], chunk, cudaMemcpyHostToDevice, st.stream);
+            if (e == cudaSuccess) {
+                e = cudaEventRecord(st.ev[b], st.stream);
+                busy[b] = true;
+            }
+        }
+        b ^= 1;
+    }
+    for (int k = 0; k < 2; ++k) {
+        if (busy[k]) {
+            const cudaError_t ek = cudaEventSynchronize(st.ev[k]);
+            if (e == cudaSuccess) e = ek;
+        }
+    }
+    if (e != cudaSuccess) {
+        error = std::string("conversation snapshot fast h2d: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+#endif
+
 // STRATA_PARK_HOST_MEMCPY=1 (opt-in, default OFF): for kv_mode != 0 (streamed/draft-ring K/V whose parts 0..3 live
 // in pinned host memory st.host.*), use resize_for_overwrite() and multi-threaded host std::memcpy instead of
 // zero-filling resize() plus per-segment synchronous CUDA/WDDM copy calls.
@@ -297,12 +459,6 @@ int park_copy_threads() {
     }();
     return n;
 }
-
-struct HostCopySpan {
-    uint8_t* dst;
-    const uint8_t* src;
-    size_t n;
-};
 
 // Persistent worker pool for parallel host-to-host K/V copies (leaked intentionally on process exit so Windows CRT
 // teardown never deadlocks on parked threads; 0% CPU while idle).
@@ -527,14 +683,19 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         // (kv_mode 0: the pools are device memory by construction, so no pointer-attribute query)
         const bool staged = a.active && src[i] != nullptr && sizes[i] > keep && a.used + (sizes[i] - keep) <= a.cap &&
                             (st.kv_mode == 0 || on_device(src[i]));
+        const bool fast_sync = !staged && park_fast_sync_on() && src[i] != nullptr && sizes[i] > keep &&
+                               (st.kv_mode == 0 || on_device(src[i]));
         const auto t1 = tick();
         const long rf0 = trace ? conversation_trace::thread_minflt() : 0;
-        if (staged) dst[i]->resize_for_overwrite(sizes[i]);
+        if (staged || fast_sync) dst[i]->resize_for_overwrite(sizes[i]);
         else dst[i]->resize(sizes[i]);
         const auto t2 = tick();
         if (trace) kv_save_trace().resize_faults += conversation_trace::thread_minflt() - rf0;
         const bool copied = dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                 const uint8_t* s = src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (fast_sync) return transfer_fast_d2h(p, s, n, error);
+#endif
                 if (!staged) return transfer(p, s, n, error);
                 const cudaError_t e = conversation_detail::copy_nonblocking(a.stage + a.used, s, n, true);
                 if (e != cudaSuccess) { error = std::string("conversation snapshot stage copy: ") + cudaGetErrorString(e); return false; }
@@ -759,10 +920,20 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             })) return false;
         return refresh_residency(st, g, upto, error);
     }
-    for (size_t i = 0; i < src.size(); ++i)
+    for (size_t i = 0; i < src.size(); ++i) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        const bool fast_h2d = park_fast_sync_on() && dst[i] != nullptr && src[i]->size() >= (256u << 10) &&
+                              (st.kv_mode == 0 || on_device(dst[i]));
+#else
+        const bool fast_h2d = false;
+#endif
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (fast_h2d) return transfer_fast_h2d(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+#endif
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
+    }
     return refresh_residency(st, g, upto, error);
 }
 
@@ -826,10 +997,20 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             })) return false;
         return refresh_residency(st, g, upto, error);
     }
-    for (size_t i = 0; i < src.size(); ++i)
+    for (size_t i = 0; i < src.size(); ++i) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        const bool fast_h2d = park_fast_sync_on() && dst[i] != nullptr && sizes[i] >= (256u << 10) &&
+                              (st.kv_mode == 0 || on_device(dst[i]));
+#else
+        const bool fast_h2d = false;
+#endif
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (fast_h2d) return transfer_fast_h2d(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+#endif
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
+    }
     return refresh_residency(st, g, upto, error);
 }
 

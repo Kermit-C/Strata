@@ -2168,6 +2168,15 @@ class StrataEngine:
             self.slot_claims.discard(slot)
             self.slot_cv.notify_all()
 
+    @staticmethod
+    def _fmt_ids(ids) -> str:
+        """Format prompt token ids as comma-separated ints; C-speed path via array('q') with exact fallback."""
+        try:
+            import array
+            return ",".join(map(str, array.array("q", ids)))
+        except (TypeError, OverflowError):
+            return ",".join(str(int(t)) for t in ids)
+
     def _coalesce(self, cancel, lead_prompt):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
@@ -2207,7 +2216,7 @@ class StrataEngine:
                 total += len(prompt)
                 picked.append((slot, prompt))
         for slot, prompt in picked:
-            self._send(f"BCO {slot} {','.join(str(int(t)) for t in prompt)}")
+            self._send(f"BCO {slot} {self._fmt_ids(prompt)}")
         if picked:
             print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
@@ -2423,7 +2432,7 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{head} {self._fmt_ids(prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2568,7 +2577,7 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings and not getattr(cancel, "_strata_co", False):
                         self._coalesce(cancel, prompt)
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{head} {self._fmt_ids(prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2970,7 +2979,7 @@ class StrataEngine:
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
-        line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
+        line = f"{head} {self._fmt_ids(ids)}\n"   # (a bad id stays the request's own ValueError)
         try:
             self.proc.stdin.write(line)
             self.proc.stdin.flush()
@@ -7263,6 +7272,29 @@ class Service:
     @staticmethod
     def _expand_image_pads(ids, counts, pad, start, literal, *, exact=True):
         """Expand template `<|vision_start|><|image_pad|>` markers into per-image pad runs; stray markers become literal text."""
+        if isinstance(ids, list):
+            out, k, pos, n = [], 0, 0, len(ids)
+            index = ids.index
+            while pos < n:
+                try:
+                    j = index(pad, pos)
+                except ValueError:
+                    out.extend(ids[pos:])
+                    break
+                if j > pos:
+                    out.extend(ids[pos:j])
+                if j > 0 and ids[j - 1] == start:
+                    # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
+                    if k == len(counts):
+                        raise ValueError("the prompt and its images do not match")
+                    out.extend([pad] * counts[k])
+                    k += 1
+                else:
+                    out.extend(literal)
+                pos = j + 1
+            if exact and k != len(counts):
+                raise ValueError("the prompt and its images do not match")
+            return out
         out, k = [], 0
         for j, t in enumerate(ids):
             if t == pad and j > 0 and ids[j - 1] == start:
