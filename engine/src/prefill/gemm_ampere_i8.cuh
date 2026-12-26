@@ -30,6 +30,7 @@
 #include "strata/prefill/rtx30_pf_exp.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -41,34 +42,82 @@ namespace strata::prefill::ampere_i8 {
 
 enum class DenseMode : int {
     Off = 0,
-    Int8 = 1,       // CUBLAS_COMPUTE_32I (284 TOPS) on eligible dense projections
-    F16Acc = 2,     // CUBLAS_COMPUTE_16F (142 TFLOPS) on eligible dense projections
+    Int8 = 1,       // CUBLAS_COMPUTE_32I (284 TOPS sm_86 / 660 TOPS sm_89) on eligible dense projections
+    F16Acc = 2,     // CUBLAS_COMPUTE_16F (142 TFLOPS sm_86 / 330 TFLOPS sm_89) on eligible dense projections
     Hybrid = 3,     // INT8 on native quantized projections, F16Acc on BF16 HC/other projections
+    Block32 = 4,    // dense_i8_tc block-32 Q8_1 x native quantized projections; stock on BF16
+    Block32F16 = 5, // dense_i8_tc block-32 on native quantized projections + F16Acc on BF16 projections
+    NativeI8 = 6,   // INT8 on native quantized projections (Q8_0/Q4_K/Q5_K/Q6_K) only; stock FP32-acc on BF16
 };
+
+inline DenseMode parse_mode_str(const char* v) {
+    if (!v || !v[0]) return DenseMode::Off;
+    if (std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0) return DenseMode::Off;
+    if (std::strcmp(v, "f16acc") == 0 || std::strcmp(v, "16f") == 0) return DenseMode::F16Acc;
+    if (std::strcmp(v, "hybrid") == 0) return DenseMode::Hybrid;
+    if (std::strcmp(v, "block32") == 0) return DenseMode::Block32;
+    if (std::strcmp(v, "block32_f16") == 0 || std::strcmp(v, "b32f16") == 0) return DenseMode::Block32F16;
+    if (std::strcmp(v, "native_i8") == 0 || std::strcmp(v, "ni8") == 0) return DenseMode::NativeI8;
+    if (std::strcmp(v, "i8") == 0 || std::strcmp(v, "int8") == 0 || std::strcmp(v, "1") == 0) return DenseMode::Int8;
+    return DenseMode::Int8;
+}
+
+// Opt-in generic sm_80+ dense prefill mode (STRATA_PF_DENSE_MODE=off|i8|f16acc|hybrid|block32|block32_f16).
+// Strictly OFF by default so stock behavior is 100% byte-identical unless explicitly requested.
+inline DenseMode parse_generic_dense_mode() {
+    static const DenseMode m = []() -> DenseMode {
+        const char* v = std::getenv("STRATA_PF_DENSE_MODE");
+        return parse_mode_str(v);
+    }();
+    return m;
+}
 
 inline DenseMode parse_dense_mode() {
     static const DenseMode m = []() -> DenseMode {
+        const DenseMode gm = parse_generic_dense_mode();
+        if (gm != DenseMode::Off) return gm;
         const char* v = std::getenv("STRATA_RTX30_Q4_PF_DENSE_MODE");
         if (!v || !v[0]) {
             const char* exp = std::getenv("STRATA_RTX30_Q4_PF_EXP");
             return (exp && exp[0] && exp[0] != '0') ? DenseMode::Int8 : DenseMode::Off;
         }
-        if (std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0) return DenseMode::Off;
-        if (std::strcmp(v, "f16acc") == 0 || std::strcmp(v, "16f") == 0) return DenseMode::F16Acc;
-        if (std::strcmp(v, "hybrid") == 0) return DenseMode::Hybrid;
-        return DenseMode::Int8;
+        return parse_mode_str(v);
     }();
     return m;
 }
 
+inline bool sm80_plus_device(int dev) {
+    if (dev < 0 || dev >= 64) return false;
+    static std::atomic<int> cache[64]{};
+    int cur = cache[dev].load(std::memory_order_acquire);
+    if (cur != 0) return cur == 1;
+    int maj = 0;
+    const bool ok = (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) && maj >= 8;
+    if (!ok) (void) cudaGetLastError();
+    cache[dev].store(ok ? 1 : 2, std::memory_order_release);
+    return ok;
+}
+
 inline bool enabled_for_device(int dev) {
+    if (parse_generic_dense_mode() != DenseMode::Off) {
+        return sm80_plus_device(dev);
+    }
     if (!strata::core::rtx30_q4_fast(dev)) return false;
     return parse_dense_mode() != DenseMode::Off;
 }
 
+inline bool block32_enabled_for_device(int dev) {
+    const DenseMode gm = parse_generic_dense_mode();
+    if (gm == DenseMode::Block32 || gm == DenseMode::Block32F16) return sm80_plus_device(dev);
+    if (!strata::core::rtx30_q4_fast(dev)) return false;
+    const char* v = std::getenv("STRATA_RTX30_Q4_PF_DENSE_MODE");
+    return v != nullptr && (std::strcmp(v, "block32") == 0 || std::strcmp(v, "block32_f16") == 0);
+}
+
 inline int k_group_size() {
     static const int kg = [] {
-        const char* v = std::getenv("STRATA_RTX30_Q4_PF_I8_KGRP");
+        const char* v = std::getenv("STRATA_PF_DENSE_I8_KGRP");
+        if (!v || !v[0]) v = std::getenv("STRATA_RTX30_Q4_PF_I8_KGRP");
         if (!v || !v[0]) return 0;
         const int x = std::atoi(v);
         return (x >= 256 && (x & 255) == 0) ? x : 0;
@@ -78,10 +127,34 @@ inline int k_group_size() {
 
 inline int min_t_threshold() {
     static const int mt = [] {
-        const char* v = std::getenv("STRATA_RTX30_Q4_PF_I8_MIN_T");
+        const char* v = std::getenv("STRATA_PF_DENSE_MIN_T");
+        if (!v || !v[0]) v = std::getenv("STRATA_RTX30_Q4_PF_I8_MIN_T");
         return (v && v[0]) ? std::max(16, std::atoi(v)) : 64;
     }();
     return mt;
+}
+
+inline int min_n_threshold() {
+    static const int mn = [] {
+        const char* v = std::getenv("STRATA_PF_DENSE_MIN_N");
+        if (v && v[0]) return std::max(64, std::atoi(v));
+        return (parse_generic_dense_mode() != DenseMode::Off) ? 512 : 64;
+    }();
+    return mn;
+}
+
+inline int min_k_threshold() {
+    static const int mk = [] {
+        const char* v = std::getenv("STRATA_PF_DENSE_MIN_K");
+        return (v && v[0]) ? std::max(128, std::atoi(v)) : 128;
+    }();
+    return mk;
+}
+
+inline bool direct_kquant_type_ok(int ggml_type, int64_t K) {
+    if (ggml_type == 8) return (K & 31) == 0;
+    if (ggml_type == 12 || ggml_type == 13 || ggml_type == 14) return (K & 255) == 0;
+    return false;
 }
 
 __device__ __forceinline__ int8_t quant_s8(float v, float inv) {
@@ -254,6 +327,128 @@ dequant_q8_0_rows_to_i8_kernel(const uint8_t* __restrict__ w_blocks, int rows, i
     }
 }
 
+__device__ __forceinline__ float ld_f16_unaligned(const uint8_t* p) {
+    const uint16_t u = (uint16_t) __ldg(p) | ((uint16_t) __ldg(p + 1) << 8);
+    return __half2float(__ushort_as_half(u));
+}
+
+__device__ __forceinline__ void k4_scale_min(int gi, const uint8_t* q, int& sc, int& m) {
+    if (gi < 4) {
+        sc = __ldg(q + gi) & 63;
+        m = __ldg(q + gi + 4) & 63;
+    } else {
+        const uint8_t q4 = __ldg(q + gi + 4);
+        sc = (q4 & 0x0F) | ((__ldg(q + gi - 4) >> 6) << 4);
+        m = (q4 >> 4) | ((__ldg(q + gi) >> 6) << 4);
+    }
+}
+
+template <int TYPE>
+__device__ __forceinline__ float decode_kquant_elem(const uint8_t* b, int gi, int l) {
+    if constexpr (TYPE == 12) {  // Q4_K: 144 B / 256 (d, dmin, scales[12], qs[128])
+        const int j64 = gi >> 1;
+        const int hi = gi & 1;
+        const float d = ld_f16_unaligned(b);
+        const float dmin = ld_f16_unaligned(b + 2);
+        int sc, m;
+        k4_scale_min(gi, b + 4, sc, m);
+        const uint8_t q = __ldg(b + 16 + 32 * j64 + l);
+        const int nib = hi ? (q >> 4) : (q & 0x0F);
+        return (d * (float) sc) * (float) nib - (dmin * (float) m);
+    } else if constexpr (TYPE == 13) {  // Q5_K: 176 B / 256 (d, dmin, scales[12], qh[32], qs[128])
+        const int j64 = gi >> 1;
+        const int hi = gi & 1;
+        const float d = ld_f16_unaligned(b);
+        const float dmin = ld_f16_unaligned(b + 2);
+        int sc, m;
+        k4_scale_min(gi, b + 4, sc, m);
+        const uint8_t qh = __ldg(b + 16 + l);
+        const uint8_t ql = __ldg(b + 48 + 32 * j64 + l);
+        const uint8_t u = (uint8_t) (1u << (2 * j64 + hi));
+        const int nib = hi ? (ql >> 4) : (ql & 0x0F);
+        return (d * (float) sc) * (float) (nib + ((qh & u) ? 16 : 0)) - (dmin * (float) m);
+    } else {  // Q6_K (14): 210 B / 256 (ql[128], qh[64], scales[16], d)
+        const int n = gi >> 2;
+        const int qu = gi & 3;
+        const uint8_t* ql = b + 64 * n;
+        const uint8_t* qh = b + 128 + 32 * n;
+        const int8_t sc = static_cast<int8_t>(__ldg(b + 192 + 8 * n + (l >> 4) + 2 * qu));
+        const float d = ld_f16_unaligned(b + 208);
+        int q;
+        if (qu == 0)      q = (__ldg(ql + l) & 0x0F) | (((__ldg(qh + l) >> 0) & 3) << 4);
+        else if (qu == 1) q = (__ldg(ql + l + 32) & 0x0F) | (((__ldg(qh + l) >> 2) & 3) << 4);
+        else if (qu == 2) q = (__ldg(ql + l) >> 4) | (((__ldg(qh + l) >> 4) & 3) << 4);
+        else              q = (__ldg(ql + l + 32) >> 4) | (((__ldg(qh + l) >> 6) & 3) << 4);
+        return d * (float) sc * (float) (q - 32);
+    }
+}
+
+// Single-pass register-resident direct Q4_K (12) / Q5_K (13) / Q6_K (14) -> per-row int8 + scale.
+// Skips FP16 intermediate scratch completely (~4x less VRAM traffic).
+// One CTA (256 threads) per output row r. Requires K % 256 == 0 and k_off % 256 == 0.
+template <int TYPE>
+__global__ void __launch_bounds__(256)
+dequant_kquant_rows_to_i8_kernel(const uint8_t* __restrict__ w_blocks, int rows, int K, int k_off, int k_ld,
+                                 int8_t* __restrict__ dst_i8, float* __restrict__ dst_scale) {
+    constexpr size_t kBlkBytes = (TYPE == 12) ? 144u : (TYPE == 13) ? 176u : 210u;
+    const int r = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    if (r >= rows) return;
+
+    const int nsb_ld = k_ld >> 8;
+    const int nsb_off = k_off >> 8;
+    const int nsb = K >> 8;
+    const uint8_t* row_ptr = w_blocks + ((size_t) r * (size_t) nsb_ld + (size_t) nsb_off) * kBlkBytes;
+    int8_t* out_row = dst_i8 + (size_t) r * (size_t) K;
+
+    const int gi = tid >> 5;   // 0..7
+    const int l = tid & 31;    // 0..31
+
+    float amax = 0.0f;
+    float reg[16];
+    const bool use_reg = (nsb <= 16);
+    if (use_reg) {
+        for (int sb = 0; sb < nsb; ++sb) {
+            const float v = decode_kquant_elem<TYPE>(row_ptr + (size_t) sb * kBlkBytes, gi, l);
+            reg[sb] = v;
+            amax = fmaxf(amax, fabsf(v));
+        }
+    } else {
+        for (int sb = 0; sb < nsb; ++sb) {
+            const float v = decode_kquant_elem<TYPE>(row_ptr + (size_t) sb * kBlkBytes, gi, l);
+            amax = fmaxf(amax, fabsf(v));
+        }
+    }
+
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    __shared__ float s_max[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) s_max[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_max[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+        if (lane == 0) s_max[0] = v;
+    }
+    __syncthreads();
+    const float row_amax = s_max[0];
+    const float scale = (row_amax > 0.0f && isfinite(row_amax)) ? (row_amax * (1.0f / 127.0f)) : 0.0f;
+    const float inv = (row_amax > 0.0f && isfinite(row_amax)) ? (127.0f / row_amax) : 0.0f;
+    if (tid == 0) dst_scale[r] = scale;
+
+    if (use_reg) {
+        for (int sb = 0; sb < nsb; ++sb) {
+            out_row[(size_t) sb * 256u + (size_t) tid] = quant_s8(reg[sb], inv);
+        }
+    } else {
+        for (int sb = 0; sb < nsb; ++sb) {
+            const float v = decode_kquant_elem<TYPE>(row_ptr + (size_t) sb * kBlkBytes, gi, l);
+            out_row[(size_t) sb * 256u + (size_t) tid] = quant_s8(v, inv);
+        }
+    }
+}
+
 // Vectorized INT32 -> FP32 epilogue: Y[t, n] = beta * Y[t, n] + (float)Y_i32[t, n] * x_scale[t] * w_scale[n].
 // Safe IN-PLACE when src_i32 == (const int32_t*)Y && lds == ldy && beta == 0.0f.
 __global__ void __launch_bounds__(256)
@@ -407,6 +602,13 @@ struct State {
     uint64_t cached_x_epoch = 0;
     cudaStream_t cached_x_stream = nullptr;
 
+    // Shared X_f16 reuse cache metadata for CUBLAS_COMPUTE_16F path
+    const uint16_t* cached_xf16_ptr = nullptr;
+    int64_t cached_xf16_T = 0;
+    int64_t cached_xf16_K = 0;
+    uint64_t cached_xf16_epoch = 0;
+    cudaStream_t cached_xf16_stream = nullptr;
+
     std::unordered_map<ShapeKey, CachedAlgo, ShapeKeyHash> algos;
 
     ~State() {
@@ -425,6 +627,9 @@ struct State {
         cached_x_ptr = nullptr;
         cached_x_T = 0;
         cached_x_K = 0;
+        cached_xf16_ptr = nullptr;
+        cached_xf16_T = 0;
+        cached_xf16_K = 0;
     }
 
     template <typename T>
@@ -527,9 +732,9 @@ struct State {
     }
 
     // Run one K-slice [k_off, k_off + k_len) via INT8 cublasLtMatmul.
-    // Supports either direct Q8_0 weights (ggml_type == 8 && w_blocks != nullptr) or 16-bit W (w_16 != nullptr).
+    // Supports direct quantized weights (Q8_0=8, Q4_K=12, Q5_K=13, Q6_K=14 when w_blocks != nullptr) or 16-bit W (w_16 != nullptr).
     bool run_i8_slice(const uint16_t* X, bool x_is_bf16, uint64_t x_epoch,
-                      const void* w_q8_0, const uint16_t* w_16, bool w_is_bf16,
+                      const void* w_blocks, int w_ggml_type, const uint16_t* w_16, bool w_is_bf16,
                       float* Y, int64_t T, int64_t N, int64_t K_tot, int64_t k_off, int64_t k_len,
                       int64_t ldy, float beta, cudaStream_t s) {
         if ((k_len & 15) != 0 || (N & 15) != 0) return false;
@@ -541,9 +746,23 @@ struct State {
             !grow_buf(w_sc, w_sc_cap, (size_t) N * sizeof(float), s)) {
             return false;
         }
-        if (w_q8_0 != nullptr) {
-            dequant_q8_0_rows_to_i8_kernel<<<(unsigned) N, 256, 0, s>>>(
-                static_cast<const uint8_t*>(w_q8_0), (int) N, (int) k_len, (int) k_off, (int) K_tot, w_i8, w_sc);
+        if (w_blocks != nullptr) {
+            const auto* wb = static_cast<const uint8_t*>(w_blocks);
+            if (w_ggml_type == 8) {
+                dequant_q8_0_rows_to_i8_kernel<<<(unsigned) N, 256, 0, s>>>(
+                    wb, (int) N, (int) k_len, (int) k_off, (int) K_tot, w_i8, w_sc);
+            } else if (w_ggml_type == 12) {
+                dequant_kquant_rows_to_i8_kernel<12><<<(unsigned) N, 256, 0, s>>>(
+                    wb, (int) N, (int) k_len, (int) k_off, (int) K_tot, w_i8, w_sc);
+            } else if (w_ggml_type == 13) {
+                dequant_kquant_rows_to_i8_kernel<13><<<(unsigned) N, 256, 0, s>>>(
+                    wb, (int) N, (int) k_len, (int) k_off, (int) K_tot, w_i8, w_sc);
+            } else if (w_ggml_type == 14) {
+                dequant_kquant_rows_to_i8_kernel<14><<<(unsigned) N, 256, 0, s>>>(
+                    wb, (int) N, (int) k_len, (int) k_off, (int) K_tot, w_i8, w_sc);
+            } else {
+                return false;
+            }
         } else if (w_is_bf16) {
             quant_rows_16_to_i8_kernel<true><<<(unsigned) N, 256, 0, s>>>(
                 w_16, (int) N, (int) N, (int) k_len, (int) k_off, (int) K_tot, w_i8, w_sc);
@@ -659,19 +878,20 @@ struct State {
 
     // Run full GEMM via INT8 cublasLtMatmul (optionally K-grouped for high-dynamic-range shapes).
     bool run_i8(const uint16_t* X, bool x_is_bf16, uint64_t x_epoch,
-                const void* w_q8_0, const uint16_t* w_16, bool w_is_bf16,
+                const void* w_blocks, int w_ggml_type, const uint16_t* w_16, bool w_is_bf16,
                 float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, cudaStream_t s) {
-        if (T < min_t_threshold() || N < 64 || K < 128 || (N & 15) != 0 || (K & 15) != 0) return false;
+        if (T < min_t_threshold() || N < min_n_threshold() || K < min_k_threshold() || (N & 15) != 0 || (K & 15) != 0)
+            return false;
         if (ldy <= 0) ldy = N;
         const int kg = k_group_size();
         if (kg <= 0 || K <= kg) {
-            return run_i8_slice(X, x_is_bf16, x_epoch, w_q8_0, w_16, w_is_bf16,
+            return run_i8_slice(X, x_is_bf16, x_epoch, w_blocks, w_ggml_type, w_16, w_is_bf16,
                                 Y, T, N, K, 0, K, ldy, beta, s);
         }
         for (int64_t k0 = 0; k0 < K; k0 += kg) {
             const int64_t kl = std::min<int64_t>(kg, K - k0);
             const float b_cur = (k0 == 0) ? beta : 1.0f;
-            if (!run_i8_slice(X, x_is_bf16, x_epoch, w_q8_0, w_16, w_is_bf16,
+            if (!run_i8_slice(X, x_is_bf16, x_epoch, w_blocks, w_ggml_type, w_16, w_is_bf16,
                               Y, T, N, K, k0, kl, ldy, b_cur, s)) {
                 return false;
             }
@@ -679,9 +899,10 @@ struct State {
         return true;
     }
 
-    // Run full GEMM via CUBLAS_COMPUTE_16F (142 TFLOPS on sm_86, 2x stock FP32-accum TC!).
-    // Converts BF16 operands to FP16 if needed, writes FP16 output to bounded scratch (<= 32 MiB) and widens to FP32 Y.
-    bool run_f16acc(cublasHandle_t handle, const uint16_t* X, bool x_is_bf16,
+    // Run full GEMM via CUBLAS_COMPUTE_16F (142 TFLOPS on sm_86, 330 TFLOPS on sm_89, 2x stock FP32-accum TC!).
+    // Converts BF16 operands to FP16 if needed (caching X_f16 across sibling projections within the same x_epoch),
+    // writes FP16 output to bounded scratch (<= 32 MiB) and widens to FP32 Y.
+    bool run_f16acc(cublasHandle_t handle, const uint16_t* X, bool x_is_bf16, uint64_t x_epoch,
                     const uint16_t* W, bool w_is_bf16,
                     float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, cudaStream_t s) {
         if (T < 64 || N < 64 || K < 64 || (N & 7) != 0 || (K & 7) != 0) return false;
@@ -698,14 +919,37 @@ struct State {
 
         constexpr size_t kMaxYBytes = 32ull << 20;
         constexpr size_t kMaxXBytes = 32ull << 20;
+        const size_t full_x_bytes = (size_t) T * (size_t) K * sizeof(uint16_t);
+        const uint16_t* xf_full = nullptr;
+        if (!x_is_bf16) {
+            xf_full = X;
+        } else if (full_x_bytes <= kMaxXBytes) {
+            const bool hit = (cached_xf16_ptr == X && cached_xf16_T == T && cached_xf16_K == K &&
+                              cached_xf16_epoch == x_epoch && cached_xf16_stream == s && x_f16 != nullptr);
+            if (!hit) {
+                if (!grow_buf(x_f16, x_f16_cap, full_x_bytes, s)) return false;
+                const int64_t ne = T * K;
+                bf16_to_f16_vec_kernel<<<(unsigned) (((ne + 3) / 4 + 255) / 256), 256, 0, s>>>(X, x_f16, ne);
+                if (cudaGetLastError() != cudaSuccess) return false;
+                cached_xf16_ptr = X;
+                cached_xf16_T = T;
+                cached_xf16_K = K;
+                cached_xf16_epoch = x_epoch;
+                cached_xf16_stream = s;
+            }
+            xf_full = x_f16;
+        } else {
+            cached_xf16_ptr = nullptr;
+        }
+
         int64_t t_slice = (int64_t) (kMaxYBytes / ((size_t) N * sizeof(uint16_t)));
-        if (x_is_bf16) {
+        if (xf_full == nullptr) {
             const int64_t tx = (int64_t) (kMaxXBytes / ((size_t) K * sizeof(uint16_t)));
             if (tx < t_slice) t_slice = tx;
         }
         t_slice = std::max<int64_t>(16, std::min<int64_t>(T, t_slice & ~7LL));
         if (!grow_buf(y_tmp, y_tmp_cap, (size_t) t_slice * (size_t) N * sizeof(uint16_t), s)) return false;
-        if (x_is_bf16 && !grow_buf(x_f16, x_f16_cap, (size_t) t_slice * (size_t) K * sizeof(uint16_t), s)) return false;
+        if (xf_full == nullptr && !grow_buf(x_f16, x_f16_cap, (size_t) t_slice * (size_t) K * sizeof(uint16_t), s)) return false;
 
         uint16_t* yh = static_cast<uint16_t*>(y_tmp);
         const __half alpha_h = __float2half(1.0f);
@@ -714,10 +958,12 @@ struct State {
 
         for (int64_t t0 = 0; t0 < T; t0 += t_slice) {
             const int64_t rows = std::min<int64_t>(t_slice, T - t0);
-            const uint16_t* xf = X + t0 * K;
-            if (x_is_bf16) {
+            const uint16_t* xf = nullptr;
+            if (xf_full != nullptr) {
+                xf = xf_full + t0 * K;
+            } else {
                 const int64_t ne = rows * K;
-                bf16_to_f16_vec_kernel<<<(unsigned) (((ne + 3) / 4 + 255) / 256), 256, 0, s>>>(xf, x_f16, ne);
+                bf16_to_f16_vec_kernel<<<(unsigned) (((ne + 3) / 4 + 255) / 256), 256, 0, s>>>(X + t0 * K, x_f16, ne);
                 if (cudaGetLastError() != cudaSuccess) return false;
                 xf = x_f16;
             }

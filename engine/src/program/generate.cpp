@@ -14145,19 +14145,30 @@ int main(int argc, char** argv) {
                 return u * 1048576.0f - (float) rank[(size_t) i];
             };
             const auto& lay = strata::kernels::cpu::expert_layout();
-#if defined(STRATA_HAVE_Q4S)
             int64_t need_from_cache = need;
-            if (lay.sk) {
+            static const bool kv_grow_free_first = [] {
+                const char* v = std::getenv("STRATA_KV_GROW_FREE_FIRST");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+#if defined(STRATA_HAVE_Q4S)
+            const bool try_free_first = lay.sk || kv_grow_free_first;
+#else
+            const bool try_free_first = kv_grow_free_first;
+#endif
+            if (try_free_first) {
                 size_t free_b = 0, total_b = 0;
                 if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                    const uint64_t keep_b = std::max<uint64_t>((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib), 960ULL) * 1048576ULL + G;
+                    const uint64_t keep_mib = kv_grow_free_first
+                        ? (uint64_t) std::max<int64_t>(256, o.vram_reserve_mib)
+                        : std::max<uint64_t>((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib), 960ULL);
+                    const uint64_t keep_b = keep_mib * 1048576ULL + G;
                     if (free_b > keep_b) {
                         const int64_t fresh_avail = (int64_t) ((free_b - keep_b) / G);
                         need_from_cache = std::max<int64_t>(0, need - fresh_avail);
                     }
                 }
+                (void) cudaGetLastError();
             }
-#endif
             auto freeable = [&]() -> int64_t {   // mapped chunks wholly inside [lo, top): a chunk a live slot shares stays
                 const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
                 const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
@@ -14165,11 +14176,7 @@ int main(int argc, char** argv) {
                 for (int64_t c = c0; c < c1; ++c) k += r.mapped(c) ? 1 : 0;
                 return k;
             };
-#if defined(STRATA_HAVE_Q4S)
             while ((int64_t) kvg.spare.size() + freeable() < need_from_cache && kvg.lo > kvg.floor) {
-#else
-            while ((int64_t) kvg.spare.size() + freeable() < need && kvg.lo > kvg.floor) {
-#endif
                 if (owner.empty()) {
                     owner.assign((size_t) xcache.slots(), -1);
                     for (size_t i = 0; i < host_res.size(); ++i)
@@ -14263,15 +14270,19 @@ int main(int argc, char** argv) {
         kvg.fresh += fresh;
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         ++kvg.grows;
+        static const bool kv_grow_free_first_log = [] {
+            const char* v = std::getenv("STRATA_KV_GROW_FREE_FIRST");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
         std::fprintf(stderr, "strata: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
                              "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
                      (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
                      (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
                      (long long) xcache.slots(),
 #if defined(STRATA_HAVE_Q4S)
-                     fresh > 0 ? (!strata::kernels::cpu::expert_layout().sk || kvg.lo <= kvg.floor ? " - and new VRAM, the cache being at its floor" : " - from free VRAM") : "");
+                     fresh > 0 ? ((!(strata::kernels::cpu::expert_layout().sk || kv_grow_free_first_log) || kvg.lo <= kvg.floor) ? " - and new VRAM, the cache being at its floor" : " - from free VRAM") : "");
 #else
-                     fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
+                     fresh > 0 ? ((!kv_grow_free_first_log || kvg.lo <= kvg.floor) ? " - and new VRAM, the cache being at its floor" : " - from free VRAM") : "");
 #endif
         if (!ok)
             std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
