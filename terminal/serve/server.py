@@ -126,6 +126,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     listen_problem,
     reasoning_repeat_coverage,
     rttime_limit_note,
+    vision_shm_enabled,
     write_sve_list,
     write_temporary,
 )
@@ -3355,20 +3356,246 @@ def card_free_mib(index: int | None, amd: bool = False) -> int | None:
         return None
 
 
+_LIBWEBP_LOCK = threading.Lock()
+_LIBWEBP_TRIED = False
+_LIBWEBP_STATE = None   # (lib, abi_ver, WebPDecoderConfig) when libwebp.so.7 is available
+_WEBP_MAX_PIXELS = 89_478_485
+
+
+def _load_libwebp(lib_path: str | None = None):
+    """Lazily load libwebp.so.7 via ctypes on Linux (or an explicit path in tests) with ABI version check."""
+    global _LIBWEBP_TRIED, _LIBWEBP_STATE
+    if lib_path is None:
+        if _LIBWEBP_TRIED:
+            return _LIBWEBP_STATE
+        with _LIBWEBP_LOCK:
+            if _LIBWEBP_TRIED:
+                return _LIBWEBP_STATE
+            _LIBWEBP_TRIED = True
+            if not sys.platform.startswith("linux"):
+                return None
+            _LIBWEBP_STATE = _load_libwebp("libwebp.so.7")
+            return _LIBWEBP_STATE
+    try:
+        import ctypes
+
+        class _WebPRGBABuffer(ctypes.Structure):
+            _fields_ = [("rgba", ctypes.c_void_p), ("stride", ctypes.c_int), ("size", ctypes.c_size_t)]
+
+        class _WebPYUVABuffer(ctypes.Structure):
+            _fields_ = [
+                ("y", ctypes.c_void_p), ("u", ctypes.c_void_p), ("v", ctypes.c_void_p), ("a", ctypes.c_void_p),
+                ("y_stride", ctypes.c_int), ("u_stride", ctypes.c_int), ("v_stride", ctypes.c_int), ("a_stride", ctypes.c_int),
+                ("y_size", ctypes.c_size_t), ("u_size", ctypes.c_size_t), ("v_size", ctypes.c_size_t), ("a_size", ctypes.c_size_t),
+            ]
+
+        class _WebPDecUnion(ctypes.Union):
+            _fields_ = [("RGBA", _WebPRGBABuffer), ("YUVA", _WebPYUVABuffer)]
+
+        class _WebPDecBuffer(ctypes.Structure):
+            _fields_ = [
+                ("colorspace", ctypes.c_int), ("width", ctypes.c_int), ("height", ctypes.c_int),
+                ("is_external_memory", ctypes.c_int), ("u", _WebPDecUnion), ("pad", ctypes.c_uint32 * 4),
+                ("private_memory", ctypes.c_void_p),
+            ]
+
+        class _WebPBitstreamFeatures(ctypes.Structure):
+            _fields_ = [
+                ("width", ctypes.c_int), ("height", ctypes.c_int), ("has_alpha", ctypes.c_int),
+                ("has_animation", ctypes.c_int), ("format", ctypes.c_int), ("pad", ctypes.c_uint32 * 5),
+            ]
+
+        class _WebPDecoderOptions(ctypes.Structure):
+            _fields_ = [
+                ("bypass_filtering", ctypes.c_int), ("no_fancy_upsampling", ctypes.c_int),
+                ("use_cropping", ctypes.c_int), ("crop_left", ctypes.c_int), ("crop_top", ctypes.c_int),
+                ("crop_width", ctypes.c_int), ("crop_height", ctypes.c_int), ("use_scaling", ctypes.c_int),
+                ("scaled_width", ctypes.c_int), ("scaled_height", ctypes.c_int), ("use_threads", ctypes.c_int),
+                ("dithering_strength", ctypes.c_int), ("flip", ctypes.c_int), ("alpha_dithering_strength", ctypes.c_int),
+                ("pad", ctypes.c_uint32 * 5),
+            ]
+
+        class _WebPDecoderConfig(ctypes.Structure):
+            _fields_ = [("input", _WebPBitstreamFeatures), ("output", _WebPDecBuffer), ("options", _WebPDecoderOptions)]
+
+        lib = ctypes.CDLL(lib_path)
+        lib.WebPInitDecoderConfigInternal.argtypes = [ctypes.POINTER(_WebPDecoderConfig), ctypes.c_int]
+        lib.WebPInitDecoderConfigInternal.restype = ctypes.c_int
+        lib.WebPGetFeaturesInternal.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(_WebPBitstreamFeatures), ctypes.c_int
+        ]
+        lib.WebPGetFeaturesInternal.restype = ctypes.c_int
+        lib.WebPDecode.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(_WebPDecoderConfig)]
+        lib.WebPDecode.restype = ctypes.c_int
+        lib.WebPFreeDecBuffer.argtypes = [ctypes.POINTER(_WebPDecBuffer)]
+        lib.WebPFreeDecBuffer.restype = None
+
+        probe = _WebPDecoderConfig()
+        for abi in (0x0209, 0x0210):
+            if lib.WebPInitDecoderConfigInternal(ctypes.byref(probe), abi):
+                return (lib, abi, _WebPDecoderConfig)
+        return None
+    except Exception:  # noqa: BLE001 - optional accelerator; Pillow fallback handles everything
+        return None
+
+
+def _decode_webp_rgb(data: bytes, *, _state=None, dest_path: Path | None = None,
+                     force_single_thread: bool = False) -> tuple[bytes | None, int, int] | None:
+    """Fast opaque single-frame WebP -> packed RGB8 decode via libwebp.so.7.
+    Uses `use_threads=1` only for large bitstreams (>= 128 KiB) unless `force_single_thread=True` (when outer Python
+    threads decode multiple images in parallel).  When `dest_path` is provided on POSIX, decodes directly into an mmap
+    of `dest_path` (zero extra copies, returning `(None, w, h)`).  Returns None on any EXIF/alpha/animation/error/
+    missing library so the caller falls back to Pillow."""
+    if len(data) < 20 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return None
+    # VP8X extended WebP flags at byte 20: 0x02=animation, 0x08=EXIF, 0x10=alpha -> let Pillow handle orientation & compositing.
+    if data[12:16] == b"VP8X":
+        if len(data) < 30 or (data[20] & 0x1A):
+            return None
+    state = _load_libwebp() if _state is None else _state
+    if state is None:
+        return None
+    try:
+        import ctypes
+        import mmap
+        lib, abi, cfg_cls = state
+        cfg = cfg_cls()
+        if not lib.WebPInitDecoderConfigInternal(ctypes.byref(cfg), abi):
+            return None
+        if lib.WebPGetFeaturesInternal(data, len(data), ctypes.byref(cfg.input), abi) != 0:
+            return None
+        w, h = int(cfg.input.width), int(cfg.input.height)
+        if cfg.input.has_alpha or cfg.input.has_animation or w <= 0 or h <= 0 or w * h > _WEBP_MAX_PIXELS:
+            return None
+        nbytes = w * h * 3
+        cfg.output.colorspace = 0   # MODE_RGB
+        cfg.output.is_external_memory = 1
+        cfg.output.u.RGBA.stride = w * 3
+        cfg.output.u.RGBA.size = nbytes
+        cfg.options.use_threads = 0 if force_single_thread else (1 if len(data) >= 131072 else 0)
+        if dest_path is not None and os.name != "nt":
+            try:
+                with open(dest_path, "w+b") as f:
+                    f.truncate(nbytes)
+                    with mmap.mmap(f.fileno(), nbytes) as mm:
+                        out_arr = (ctypes.c_uint8 * nbytes).from_buffer(mm)
+                        cfg.output.u.RGBA.rgba = ctypes.addressof(out_arr)
+                        try:
+                            st = lib.WebPDecode(data, len(data), ctypes.byref(cfg))
+                        finally:
+                            lib.WebPFreeDecBuffer(ctypes.byref(cfg.output))
+                            del out_arr
+                if st != 0:
+                    dest_path.unlink(missing_ok=True)
+                    return None
+                return None, w, h
+            except Exception:  # noqa: BLE001 - clean up and fall back
+                dest_path.unlink(missing_ok=True)
+                return None
+        out = bytearray(nbytes)
+        out_arr = (ctypes.c_uint8 * nbytes).from_buffer(out)
+        cfg.output.u.RGBA.rgba = ctypes.addressof(out_arr)
+        try:
+            st = lib.WebPDecode(data, len(data), ctypes.byref(cfg))
+        finally:
+            lib.WebPFreeDecBuffer(ctypes.byref(cfg.output))
+        if st != 0:
+            return None
+        return bytes(out), w, h
+    except Exception:  # noqa: BLE001 - safe fallback to Pillow
+        return None
+
+
+_VISION_DECODE_POOL_LOCK = threading.Lock()
+_VISION_DECODE_POOL = None
+
+
+def _vision_decode_pool():
+    """Lazy thread pool for parallel multi-image CPU decoding (base64/WebP/Pillow) outside Vision.lock."""
+    global _VISION_DECODE_POOL
+    if _VISION_DECODE_POOL is None:
+        with _VISION_DECODE_POOL_LOCK:
+            if _VISION_DECODE_POOL is None:
+                from concurrent.futures import ThreadPoolExecutor
+                workers = min(8, os.cpu_count() or 4)
+                _VISION_DECODE_POOL = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="vision-dec")
+    return _VISION_DECODE_POOL
+
+
+class _PredecodedItem:
+    __slots__ = ("raw", "raw_key", "is_passthrough", "rgb_path", "w", "h", "key")
+
+    def __init__(self, raw: bytes, raw_key: str, *, is_passthrough: bool = False,
+                 rgb_path: Path | None = None, w: int = 0, h: int = 0, key: str | None = None):
+        self.raw = raw
+        self.raw_key = raw_key
+        self.is_passthrough = is_passthrough
+        self.rgb_path = rgb_path
+        self.w = w
+        self.h = h
+        self.key = key
+
+    def cleanup(self) -> None:
+        if self.rgb_path is not None:
+            self.rgb_path.unlink(missing_ok=True)
+            self.rgb_path = None
+
+
+class PredecodedBatch:
+    """CPU-predecoded image payloads and temporary `/dev/shm` RGB files created outside Service._turn()."""
+
+    def __init__(self):
+        self.by_index: dict[int, tuple[bytes, str]] = {}
+        self.items: dict[str, _PredecodedItem] = {}
+
+    def cleanup(self) -> None:
+        for item in self.items.values():
+            item.cleanup()
+        self.items.clear()
+
+
 class Vision:
     """The resident image encoder: `strata-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     lines and writes each image's embeddings; results are cached by the image's hash, so a conversation that
     sends the same picture again (every turn, with most clients) encodes it once."""
 
     cache_batches = 0   # requests inside batch(): their encoded files stay until they copied them
+    SHM_MIN_FREE_BYTES = 512 << 20   # 512 MiB minimum free in /dev/shm
 
     @staticmethod
-    def work_dir() -> Path:
+    def _shm_enabled(env: dict | None = None) -> bool:
+        return vision_shm_enabled(env)
+
+    @staticmethod
+    def _shm_dir_ready(min_free: int = SHM_MIN_FREE_BYTES) -> Path | None:
+        shm = Path("/dev/shm")
+        if sys.platform.startswith("linux") and shm.is_dir() and os.access(shm, os.W_OK):
+            try:
+                if shutil.disk_usage(shm).free >= min_free:
+                    return shm
+            except OSError:
+                pass
+        return None
+
+    @staticmethod
+    def work_dir(*, use_shm: bool = False) -> Path:
         """#480: the directory for the encoder's files.  The engine reads the embeddings file named in a `GENI` line
         and the encoder the output named in an `ENC <image> <out>` line, both split at spaces, so a space in the path
-        (a %TEMP% under a user name with a space) broke every image.  The system temp directory is used while its path
-        has no space, then the working directory, then the system drive's root; the plain temp directory is the last
-        resort (the encoder's own files are then named relative to it, see `_start`)."""
+        (a %TEMP% under a user name with a space) broke every image.  When `use_shm=True` on Linux and `/dev/shm` has
+        at least 512 MiB free, the directory is placed inside `/dev/shm` for zero-disk-I/O RAM transport.  Otherwise
+        the system temp directory is used while its path has no space, then the working directory, then the system
+        drive's root; the plain temp directory is the last resort (the encoder's own files are then named relative to
+        it, see `_start`)."""
+        if use_shm:
+            shm = Vision._shm_dir_ready()
+            if shm is not None:
+                try:
+                    d = Path(tempfile.mkdtemp(prefix="strata-vision-", dir=shm))
+                    if " " not in str(d):
+                        return d
+                    d.rmdir()
+                except OSError:
+                    pass
         for parent in (None, Path.cwd(), Path(os.environ.get("SystemDrive", "C:") + os.sep)):
             try:
                 d = Path(tempfile.mkdtemp(prefix="strata-vision-", dir=parent))
@@ -3389,7 +3616,11 @@ class Vision:
             label = "no limit" if self.max_tokens == 0 else f"{self.max_tokens} image tokens"
             print(f"[strata] images: STRATA_VISION_MAX_TOKENS={env_override} overrides vision.max_tokens ({label})", flush=True)
         args = self.reader_args(cfg, env)
-        self.dir = self.work_dir()
+        self.use_shm = self._shm_enabled(env)
+        self.dir = self.work_dir(use_shm=True) if self.use_shm else self.work_dir()
+        self._dir_on_shm = self.use_shm and str(self.dir).startswith("/dev/shm/")
+        self.supports_encrgb = False
+        self.supports_encbatch = False
         self.spawn = (args, log, env)                   # to start it again after an unload
         # AMD: the GPU reader (strata-vision-hip) has the CPU reader (strata-vision, same program, no GPU runtime) to
         # fall back on when it does not start; _start switches to it by itself
@@ -3406,7 +3637,7 @@ class Vision:
         self.stopped = True
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
-        self.cache_max = self.DEFAULT_CACHE_MAX
+        self.cache_max = self.cache_limit_from_env(env)
         self._raw_to_key: dict[str, str] = {}
         self._key_to_raws: dict[str, set[str]] = {}
         self._pinned_files: dict[str, int] = {}
@@ -3429,6 +3660,21 @@ class Vision:
     # there is the person's: 0 means no limit, as before.
     DEFAULT_MAX_TOKENS = {"gpu": 1024, "cpu": 300}
     DEFAULT_CACHE_MAX = 128
+
+    @staticmethod
+    def cache_limit_from_env(env: dict | None = None) -> int:
+        """Opt-in STRATA_VISION_CACHE_MAX override (positive integer; default DEFAULT_CACHE_MAX = 128)."""
+        raw = (os.environ if env is None else env).get("STRATA_VISION_CACHE_MAX")
+        if raw is None or not str(raw).strip():
+            return Vision.DEFAULT_CACHE_MAX
+        s = str(raw).strip()
+        try:
+            n = int(s)
+        except ValueError:
+            raise ValueError(f"STRATA_VISION_CACHE_MAX must be a positive integer (got {raw!r})") from None
+        if n <= 0:
+            raise ValueError(f"STRATA_VISION_CACHE_MAX must be a positive integer (got {raw!r})")
+        return n
 
     @staticmethod
     def elastic_ask_mib(cfg: dict, max_tokens: int) -> int:
@@ -3605,6 +3851,8 @@ class Vision:
         # Since 0.2.16 strata-vision has no other reader to fall back on: a GPU reader that does not start is replaced by the CPU reader (_start).
         words = line.split()
         self.reader = words[2] if len(words) > 2 else None
+        self.supports_encrgb = "encrgb=1" in words[3:]
+        self.supports_encbatch = "encbatch=1" in words[3:]
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
     #: judged: the pipe's end does not come, the process's end is what counts.
@@ -3696,16 +3944,45 @@ class Vision:
             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
             self.cpu_note = None
 
+    def _shm_active(self) -> bool:
+        if "use_shm" in self.__dict__:
+            return bool(self.use_shm)
+        return self._shm_enabled()
+
+    def _use_encrgb(self) -> bool:
+        return self._shm_active() and bool(getattr(self, "supports_encrgb", False))
+
+    def _use_encbatch(self) -> bool:
+        if not (self._use_encrgb() and bool(getattr(self, "supports_encbatch", False))):
+            return False
+        spawn = getattr(self, "spawn", None)
+        env = spawn[2] if isinstance(spawn, tuple) and len(spawn) >= 3 else None
+        raw = (os.environ if env is None else env).get("STRATA_VIT_BATCH")
+        if raw is not None and str(raw).strip() != "":
+            return str(raw).strip().lower() not in ("0", "false", "off", "no")
+        return True
+
+    def _shm_low_space(self) -> bool:
+        if not getattr(self, "_dir_on_shm", False):
+            return False
+        try:
+            return shutil.disk_usage(self.dir).free < self.SHM_MIN_FREE_BYTES
+        except OSError:
+            return False
+
     def all_cached(self, sources: list) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run."""
         try:
             with self.lock:
                 self._ensure_dir()
+                use_encrgb = self._use_encrgb()
                 for src in sources:
                     raw = src if isinstance(src, bytes) else self.load(src)
                     raw_key = hashlib.sha256(raw).hexdigest()[:32]
                     if self._lookup_raw(raw_key) is not None:
                         continue
+                    if use_encrgb and not self._is_passthrough(raw):
+                        return False
                     key = hashlib.sha256(self.normalize(raw)).hexdigest()[:32]
                     if key not in self.cache:
                         return False
@@ -3778,13 +4055,47 @@ class Vision:
             return False
 
     @staticmethod
+    def _is_passthrough(data: bytes) -> bool:
+        jpeg = data[:3] == b"\xff\xd8\xff"
+        return bool((jpeg and not Vision._exif_rotated(data)) or data[:8] == b"\x89PNG\r\n\x1a\n" or
+                    data[:2] == b"BM" or data[:6] in (b"GIF87a", b"GIF89a"))
+
+    @staticmethod
+    def decode_rgb(data: bytes) -> tuple[bytes, int, int]:
+        """Decode image bytes directly to packed 24-bit RGB (`(rgb_bytes, w, h)`), applying EXIF orientation and
+        flattening alpha onto white (exact same pixels as `normalize()`, without BMP encoding)."""
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            fast = _decode_webp_rgb(data)
+            if fast is not None:
+                return fast
+        try:
+            import io
+            from PIL import Image
+        except ImportError:
+            raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
+                             "GIF work without it") from None
+        try:
+            im = Image.open(io.BytesIO(data), formats=PICTURE_FORMATS)
+            im.load()
+            from PIL import ImageOps
+            im = ImageOps.exif_transpose(im)             # the camera's orientation tag, applied (#1229)
+        except Exception as e:
+            raise ValueError(f"the image could not be read ({e})") from None
+        if im.mode in ("RGBA", "LA", "P") and "transparency" in im.info or im.mode in ("RGBA", "LA"):
+            im = im.convert("RGBA")
+            bg = Image.new("RGB", im.size, (255, 255, 255))   # transparent areas become white, not black
+            bg.paste(im, mask=im.split()[-1])
+            im = bg
+        elif im.mode != "RGB":
+            im = im.convert("RGB")
+        return im.tobytes(), im.width, im.height
+
+    @staticmethod
     def normalize(data: bytes, *, force: bool = False) -> bytes:
         """The formats strata-vision's decoder (stb_image) reads pass through; anything else is converted to
         uncompressed 24-bit BMP (lossless RGB, avoiding zlib encode/decode overhead on short-lived temp files).
         A JPEG with an EXIF Orientation other than 1 is turned upright first (needs Pillow)."""
-        jpeg = data[:3] == b"\xff\xd8\xff"
-        if not force and ((jpeg and not Vision._exif_rotated(data)) or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or \
-                data[:6] in (b"GIF87a", b"GIF89a")):
+        if not force and Vision._is_passthrough(data):
             return data
         try:
             import io
@@ -3875,15 +4186,21 @@ class Vision:
             if not self.cache_batches:
                 self._trim_cache()
 
-    def _trim_cache(self):
-        """The caller holds self.lock; keep at most `_cache_limit()` unpinned images once no batch still needs their paths."""
+    def _trim_cache(self, held=None):
+        """The caller holds self.lock; keep at most `_cache_limit()` unpinned images once no batch still needs their paths.
+        When the work directory lives on /dev/shm, also evict oldest unpinned entries while free space is below SHM_MIN_FREE_BYTES."""
         limit = self._cache_limit()
-        pinned = self._pinned_map()
+        pinned = self._pinned_map() if held is None else (set(self._pinned_map()) | held)
+        low_shm = None
         for old in list(self.cache):
             if len(self.cache) <= limit:
-                break
+                if low_shm is None:
+                    low_shm = self._shm_low_space()
+                if not low_shm:
+                    break
             if str(self.cache[old][0]) not in pinned:
                 self._evict_key(old)
+                low_shm = None
 
 
     @contextlib.contextmanager
@@ -3907,65 +4224,342 @@ class Vision:
             yield
 
 
+    def _decode_miss_to_item(self, raw: bytes, raw_key: str, *, force_single_thread: bool = False) -> _PredecodedItem:
+        """Decode one uncached image outside `self.lock` into a `_PredecodedItem` (temp `.rgb` for non-passthrough)."""
+        if self._is_passthrough(raw):
+            return _PredecodedItem(raw, raw_key, is_passthrough=True, key=raw_key)
+        if not self.dir.is_dir():
+            self.dir.mkdir(parents=True, exist_ok=True)
+        cand = self.dir / f"{raw_key}-{uuid.uuid4().hex[:8]}.rgb"
+        try:
+            direct = (_decode_webp_rgb(raw, dest_path=cand, force_single_thread=force_single_thread)
+                      if (raw[:4] == b"RIFF" and raw[8:12] == b"WEBP") else None)
+            if direct is not None:
+                _, w, h = direct
+                return _PredecodedItem(raw, raw_key, is_passthrough=False, rgb_path=cand, w=w, h=h, key=raw_key)
+            rgb_bytes, w, h = self.decode_rgb(raw)
+            cand.write_bytes(rgb_bytes)
+            return _PredecodedItem(raw, raw_key, is_passthrough=False, rgb_path=cand, w=w, h=h, key=raw_key)
+        except BaseException:
+            cand.unlink(missing_ok=True)
+            raise
+
+    def _decode_many_misses(self, unique_misses: list[tuple[str, bytes]], cancel=None) -> dict[str, _PredecodedItem]:
+        """Decode unique cache-miss images into `_PredecodedItem`s (in parallel when >= 2), cleaning up on error."""
+        items: dict[str, _PredecodedItem] = {}
+        if not unique_misses:
+            return items
+        if len(unique_misses) == 1:
+            raw_key, raw = unique_misses[0]
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            items[raw_key] = self._decode_miss_to_item(raw, raw_key, force_single_thread=False)
+            return items
+        pool = _vision_decode_pool()
+        futs = [(rk, pool.submit(self._decode_miss_to_item, raw, rk, force_single_thread=True))
+                for rk, raw in unique_misses]
+        try:
+            for rk, fut in futs:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                items[rk] = fut.result()
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+            return items
+        except BaseException:
+            for _rk, fut in futs:
+                try:
+                    fut.result().cleanup()
+                except BaseException:
+                    pass
+            for item in items.values():
+                item.cleanup()
+            items.clear()
+            raise
+
+    def _nonblocking_cached_hint(self, raw_key: str) -> bool:
+        """Best-effort cache check that never blocks on `self.lock` (so pre-decode overlaps with active ViT GPU work)."""
+        got = self.lock.acquire(blocking=False)
+        if got:
+            try:
+                return self._lookup_raw(raw_key) is not None
+            finally:
+                self.lock.release()
+        try:
+            if raw_key in self.cache:
+                return True
+            raw_to_key = self.__dict__.get("_raw_to_key")
+            if raw_to_key:
+                k = raw_to_key.get(raw_key)
+                if k is not None and k in self.cache:
+                    return True
+        except RuntimeError:
+            pass
+        return False
+
+    def predecode_for_batch(self, sources: list, *, cancel=None,
+                            prehashed: dict[int, str] | None = None) -> PredecodedBatch:
+        """Lock-free CPU pre-decode (base64 load + sha256 + parallel WebP -> /dev/shm RGB) run BEFORE acquiring
+        `Service._turn()`, overlapping Request B's CPU work with Request A's GPU ViT/AR execution."""
+        batch = PredecodedBatch()
+        unique_misses: list[tuple[str, bytes]] = []
+        seen_keys: set[str] = set()
+        try:
+            for idx, src in enumerate(sources):
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                is_data_url = isinstance(src, str) and src.startswith("data:")
+                known_raw_key = prehashed.get(id(src)) if (prehashed is not None and is_data_url) else None
+                if known_raw_key is not None and self._nonblocking_cached_hint(known_raw_key):
+                    continue
+                raw = src if isinstance(src, bytes) else self.load(src)
+                raw_key = known_raw_key if known_raw_key is not None else hashlib.sha256(raw).hexdigest()[:32]
+                if prehashed is not None and is_data_url:
+                    prehashed[id(src)] = raw_key
+                batch.by_index[idx] = (raw, raw_key)
+                if self._nonblocking_cached_hint(raw_key):
+                    continue
+                if raw_key not in seen_keys:
+                    seen_keys.add(raw_key)
+                    unique_misses.append((raw_key, raw))
+            if unique_misses and (not self.alive() or getattr(self, "supports_encrgb", False)):
+                batch.items = self._decode_many_misses(unique_misses, cancel=cancel)
+            return batch
+        except BaseException:
+            batch.cleanup()
+            raise
+
+    def _encode_batch(self, items: list[_PredecodedItem], *, keep=(), cancel=None) -> dict[str, tuple[Path, int]]:
+        """Encode 2+ unique uncached images in one `ENCBATCH <m>` round-trip (true varlen ViT batching)."""
+        results: dict[str, tuple[Path, int]] = {}
+        with self.lock:
+            if (self._ensure_dir() or getattr(self, "_dir_stale", False)) and self.alive():
+                self.restart()
+            pending: list[_PredecodedItem] = []
+            for item in items:
+                hit = self._lookup_raw(item.raw_key)
+                if hit is not None:
+                    self.cache[hit] = self.cache.pop(hit)
+                    results[item.raw_key] = self.cache[hit]
+                    item.cleanup()
+                else:
+                    pending.append(item)
+            if not pending:
+                return results
+            if len(pending) == 1:
+                only = pending[0]
+                results[only.raw_key] = self._encode_preloaded(
+                    only.raw, only.raw_key, predecoded_item=only, keep=keep)
+                return results
+            if self.proc is None or self.proc.stdin is None:
+                for item in pending:
+                    item.cleanup()
+                raise ValueError("the picture reader is not running")
+            temp_files: list[Path] = []
+            cmd_lines = [f"ENCBATCH {len(pending)}\n"]
+            out_entries: list[tuple[_PredecodedItem, str, Path]] = []
+            try:
+                for item in pending:
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone()
+                    key = item.raw_key
+                    out = self.dir / f"{key}.sve"
+                    if item.is_passthrough:
+                        img_file = self.dir / f"{key}-{uuid.uuid4().hex[:8]}.img"
+                        img_file.write_bytes(item.raw)
+                        temp_files.append(img_file)
+                        cmd_lines.append(f"IMG {img_file.name} {out.name}\n")
+                    else:
+                        if item.rgb_path is None or not item.rgb_path.is_file():
+                            rgb_bytes, w, h = self.decode_rgb(item.raw)
+                            item.rgb_path = self.dir / f"{key}-{uuid.uuid4().hex[:8]}.rgb"
+                            item.rgb_path.write_bytes(rgb_bytes)
+                            item.w, item.h = w, h
+                        temp_files.append(item.rgb_path)
+                        cmd_lines.append(f"RGB {item.rgb_path.name} {item.w} {item.h} {out.name}\n")
+                    out_entries.append((item, key, out))
+                self.proc.stdin.write("".join(cmd_lines))
+                self.proc.stdin.flush()
+                try:
+                    hdr = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+                    if not hdr.startswith("OKBATCH "):
+                        raise ValueError("the image could not be read: " + (hdr[4:] if hdr.startswith("ERR") else
+                                                                            "the vision encoder stopped"))
+                    hdr_parts = hdr.split()
+                    if len(hdr_parts) < 2 or int(hdr_parts[1]) != len(pending):
+                        raise ValueError(f"the image could not be read: unexpected batch reply ({hdr})")
+                    for item, key, out in out_entries:
+                        line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+                        if not line.startswith("OK"):
+                            raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                                "the vision encoder stopped"))
+                        tokens = int(line.split()[1])
+                        self.cache[key] = (out, tokens)
+                        self._remember_raw(item.raw_key, key)
+                        self.warn_if_over_limit(tokens)
+                        results[item.raw_key] = self.cache[key]
+                except RuntimeError as e:
+                    self.stopped = True
+                    raise ValueError(str(e)) from None
+            finally:
+                for p in temp_files:
+                    p.unlink(missing_ok=True)
+                for item in pending:
+                    item.cleanup()
+            if not self.cache_batches:
+                held = {str(p) for p in keep} | {str(out) for _, _, out in out_entries}
+                self._trim_cache(held=held)
+            return results
+
     def resolve_or_encode_all(self, sources: list, *, on_miss=None, cancel=None,
-                              prehashed: dict[int, str] | None = None) -> list[tuple[Path, int]]:
+                              prehashed: dict[int, str] | None = None,
+                              predecoded: PredecodedBatch | None = None) -> list[tuple[Path, int]]:
         """Single-pass cache resolution + encoding for every image of one request.
 
         Decodes (`load`) and hashes (`sha256`) each image at most once (zero times when `prehashed` already holds
         `id(src) -> raw_key` for an immutable `data:` URL that hits `self.cache`).  When all images hit the cache,
         `on_miss` (e.g. `_vision_up`) is never invoked."""
         out: list[tuple[Path, int] | None] = [None] * len(sources)
-        misses: list[tuple[int, bytes, str, bytes, str]] = []
-        seen_misses: dict[str, tuple[bytes, bytes, str]] = {}
-        for idx, src in enumerate(sources):
-            if cancel is not None and cancel.is_set():
-                raise ClientGone()
-            is_data_url = isinstance(src, str) and src.startswith("data:")
-            known_raw_key = prehashed.get(id(src)) if (prehashed is not None and is_data_url) else None
-            if known_raw_key is not None:
+        shm_active = self._shm_active()
+        if not shm_active:
+            misses: list[tuple[int, bytes, str, bytes | None, str | None]] = []
+            seen_misses: dict[str, tuple[bytes, bytes | None, str | None]] = {}
+            for idx, src in enumerate(sources):
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                is_data_url = isinstance(src, str) and src.startswith("data:")
+                known_raw_key = prehashed.get(id(src)) if (prehashed is not None and is_data_url) else None
+                if known_raw_key is not None:
+                    with self.lock:
+                        self._ensure_dir()
+                        hit = self._lookup_raw(known_raw_key)
+                        if hit is not None:
+                            self.cache[hit] = self.cache.pop(hit)
+                            out[idx] = self.cache[hit]
+                            continue
+                raw = src if isinstance(src, bytes) else self.load(src)
+                raw_key = known_raw_key if known_raw_key is not None else hashlib.sha256(raw).hexdigest()[:32]
+                if prehashed is not None and is_data_url:
+                    prehashed[id(src)] = raw_key
                 with self.lock:
                     self._ensure_dir()
-                    hit = self._lookup_raw(known_raw_key)
+                    hit = self._lookup_raw(raw_key)
                     if hit is not None:
                         self.cache[hit] = self.cache.pop(hit)
                         out[idx] = self.cache[hit]
                         continue
-            raw = src if isinstance(src, bytes) else self.load(src)
-            raw_key = known_raw_key if known_raw_key is not None else hashlib.sha256(raw).hexdigest()[:32]
-            if prehashed is not None and is_data_url:
-                prehashed[id(src)] = raw_key
-            with self.lock:
-                self._ensure_dir()
-                hit = self._lookup_raw(raw_key)
-                if hit is not None:
-                    self.cache[hit] = self.cache.pop(hit)
-                    out[idx] = self.cache[hit]
+                prev_miss = seen_misses.get(raw_key)
+                if prev_miss is not None:
+                    misses.append((idx, prev_miss[0], raw_key, prev_miss[1], prev_miss[2]))
                     continue
-            prev_miss = seen_misses.get(raw_key)
-            if prev_miss is not None:
-                misses.append((idx, prev_miss[0], raw_key, prev_miss[1], prev_miss[2]))
-                continue
-            data = self.normalize(raw)
-            key = hashlib.sha256(data).hexdigest()[:32]
-            with self.lock:
-                self._ensure_dir()
-                if key in self.cache:
-                    self._remember_raw(raw_key, key)
-                    self.cache[key] = self.cache.pop(key)
-                    out[idx] = self.cache[key]
-                    continue
-            seen_misses[raw_key] = (raw, data, key)
-            misses.append((idx, raw, raw_key, data, key))
-        if not misses:
+                try:
+                    data = self.normalize(raw)
+                except ValueError:
+                    if on_miss is not None:
+                        seen_misses[raw_key] = (raw, None, None)
+                        misses.append((idx, raw, raw_key, None, None))
+                        continue
+                    raise
+                key = raw_key if data is raw else hashlib.sha256(data).hexdigest()[:32]
+                with self.lock:
+                    self._ensure_dir()
+                    if key in self.cache:
+                        self._remember_raw(raw_key, key)
+                        self.cache[key] = self.cache.pop(key)
+                        out[idx] = self.cache[key]
+                        continue
+                seen_misses[raw_key] = (raw, data, key)
+                misses.append((idx, raw, raw_key, data, key))
+            if not misses:
+                return out  # type: ignore[return-value]
+            if on_miss is not None:
+                on_miss()
+            for idx, raw, raw_key, data, key in misses:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                keep = [r[0] for r in out if r is not None]
+                out[idx] = self._encode_preloaded(raw, raw_key, data=data, key=key, keep=keep)
             return out  # type: ignore[return-value]
-        if on_miss is not None:
-            on_miss()
-        for idx, raw, raw_key, data, key in misses:
-            if cancel is not None and cancel.is_set():
-                raise ClientGone()
-            keep = [r[0] for r in out if r is not None]
-            out[idx] = self._encode_preloaded(raw, raw_key, data=data, key=key, keep=keep)
-        return out  # type: ignore[return-value]
+
+        # SHM / fast path: deduplicate unique misses, decode in parallel outside self.lock, and batch via ENCBATCH.
+        miss_slots: dict[str, list[int]] = {}
+        miss_raw: dict[str, bytes] = {}
+        local_predecoded: dict[str, _PredecodedItem] = {}
+        try:
+            for idx, src in enumerate(sources):
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                pre_pair = predecoded.by_index.get(idx) if predecoded is not None else None
+                if pre_pair is not None:
+                    raw, raw_key = pre_pair
+                else:
+                    is_data_url = isinstance(src, str) and src.startswith("data:")
+                    known_raw_key = prehashed.get(id(src)) if (prehashed is not None and is_data_url) else None
+                    if known_raw_key is not None:
+                        with self.lock:
+                            self._ensure_dir()
+                            hit = self._lookup_raw(known_raw_key)
+                            if hit is not None:
+                                self.cache[hit] = self.cache.pop(hit)
+                                out[idx] = self.cache[hit]
+                                continue
+                    raw = src if isinstance(src, bytes) else self.load(src)
+                    raw_key = known_raw_key if known_raw_key is not None else hashlib.sha256(raw).hexdigest()[:32]
+                    if prehashed is not None and is_data_url:
+                        prehashed[id(src)] = raw_key
+                with self.lock:
+                    self._ensure_dir()
+                    hit = self._lookup_raw(raw_key)
+                    if hit is not None:
+                        self.cache[hit] = self.cache.pop(hit)
+                        out[idx] = self.cache[hit]
+                        continue
+                miss_slots.setdefault(raw_key, []).append(idx)
+                if raw_key not in miss_raw:
+                    miss_raw[raw_key] = raw
+            if not miss_slots:
+                return out  # type: ignore[return-value]
+
+            pre_items = predecoded.items if predecoded is not None else {}
+            to_decode = [(rk, miss_raw[rk]) for rk in miss_slots if rk not in pre_items]
+            if len(to_decode) >= 2 and (not self.alive() or getattr(self, "supports_encrgb", False)):
+                local_predecoded = self._decode_many_misses(to_decode, cancel=cancel)
+
+            if on_miss is not None:
+                on_miss()
+
+            if len(miss_slots) >= 2 and self._use_encbatch():
+                batch_items: list[_PredecodedItem] = []
+                need_more = [(rk, miss_raw[rk]) for rk in miss_slots
+                             if rk not in pre_items and rk not in local_predecoded]
+                if need_more:
+                    local_predecoded.update(self._decode_many_misses(need_more, cancel=cancel))
+                for rk in miss_slots:
+                    item = pre_items.get(rk) or local_predecoded.get(rk)
+                    if item is None:
+                        item = self._decode_miss_to_item(miss_raw[rk], rk, force_single_thread=False)
+                        local_predecoded[rk] = item
+                    batch_items.append(item)
+                keep = [r[0] for r in out if r is not None]
+                batch_res = self._encode_batch(batch_items, keep=keep, cancel=cancel)
+                for rk, idxs in miss_slots.items():
+                    res = batch_res[rk]
+                    for idx in idxs:
+                        out[idx] = res
+                return out  # type: ignore[return-value]
+
+            for rk, idxs in miss_slots.items():
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                keep = [r[0] for r in out if r is not None]
+                item = pre_items.get(rk) or local_predecoded.get(rk)
+                res = self._encode_preloaded(miss_raw[rk], rk, predecoded_item=item, keep=keep)
+                for idx in idxs:
+                    out[idx] = res
+            return out  # type: ignore[return-value]
+        finally:
+            for item in local_predecoded.values():
+                item.cleanup()
 
     def encode_all(self, sources: list, cancel=None) -> list[tuple[Path, int]]:
         """encode() for every image of one request: the files of this request's earlier images are never evicted to
@@ -3986,7 +4580,8 @@ class Vision:
         return self._encode_preloaded(raw, raw_key, keep=keep)
 
     def _encode_preloaded(self, raw: bytes, raw_key: str, *, data: bytes | None = None,
-                          key: str | None = None, keep=()) -> tuple[Path, int]:
+                          key: str | None = None, predecoded_item: _PredecodedItem | None = None,
+                          keep=()) -> tuple[Path, int]:
         with self.lock:
             if (self._ensure_dir() or getattr(self, "_dir_stale", False)) and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
@@ -3995,39 +4590,86 @@ class Vision:
             if hit is not None:
                 self.cache[hit] = self.cache.pop(hit)                  # most recently used last
                 return self.cache[hit]
+            use_encrgb = self._use_encrgb()
+        raw_rgb: tuple[bytes | None, int, int] | None = None
+        rgb_direct_file: Path | None = None
         if data is None:
-            data = self.normalize(raw)
-        if key is None:
-            key = hashlib.sha256(data).hexdigest()[:32]
+            if (use_encrgb and predecoded_item is not None and not predecoded_item.is_passthrough
+                    and predecoded_item.rgb_path is not None and predecoded_item.rgb_path.is_file()):
+                key = raw_key
+                raw_rgb = (None, predecoded_item.w, predecoded_item.h)
+                rgb_direct_file = predecoded_item.rgb_path
+            elif use_encrgb and not self._is_passthrough(raw):
+                key = raw_key
+                cand = self.dir / f"{key}.rgb"
+                direct = _decode_webp_rgb(raw, dest_path=cand) if (raw[:4] == b"RIFF" and raw[8:12] == b"WEBP") else None
+                if direct is not None:
+                    raw_rgb = direct
+                    rgb_direct_file = cand
+                else:
+                    raw_rgb = self.decode_rgb(raw)
+            else:
+                data = self.normalize(raw)
+        if raw_rgb is None and key is None:
+            key = raw_key if data is raw else hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
             if (self._ensure_dir() or getattr(self, "_dir_stale", False)) and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
                                             # invisible to it and every picture would fail until the server is restarted
             if key in self.cache:
+                if rgb_direct_file is not None:
+                    rgb_direct_file.unlink(missing_ok=True)
+                    if predecoded_item is not None and predecoded_item.rgb_path == rgb_direct_file:
+                        predecoded_item.rgb_path = None
                 self._remember_raw(raw_key, key)
                 self.cache[key] = self.cache.pop(key)                  # most recently used last
                 return self.cache[key]
             if self.proc is None or self.proc.stdin is None:           # an elastic encoder not started yet, or one that was unloaded
+                if rgb_direct_file is not None:
+                    rgb_direct_file.unlink(missing_ok=True)
+                    if predecoded_item is not None and predecoded_item.rgb_path == rgb_direct_file:
+                        predecoded_item.rgb_path = None
                 raise ValueError("the picture reader is not running")
-            img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
-            img.write_bytes(data)
-            try:
-                self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
-                self.proc.stdin.flush()
+            out = self.dir / f"{key}.sve"
+            if raw_rgb is not None:
+                rgb_bytes, w, h = raw_rgb
+                rgb_file = rgb_direct_file if (rgb_direct_file is not None and rgb_direct_file.is_file()) else (self.dir / f"{key}.rgb")
+                if rgb_direct_file is None or not rgb_file.is_file():
+                    if rgb_bytes is None:
+                        rgb_bytes, w, h = self.decode_rgb(raw)
+                    rgb_file.write_bytes(rgb_bytes)
                 try:
-                    line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
-                    if line.startswith("ERR cannot read the image"):
-                        converted = self.normalize(data, force=True)
-                        if converted != data:
-                            img.write_bytes(converted)
-                            self.proc.stdin.write(f"ENC {img.name} {out.name}\n")
-                            self.proc.stdin.flush()
-                            line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
-                except RuntimeError as e:                 # silent for VISION_ENCODE_S: the encoder was ended (#1317)
-                    self.stopped = True                   # alive() is False, so the next request starts it again
-                    raise ValueError(str(e)) from None
-            finally:                                                   # #352: also when the encoder's pipe is gone
-                img.unlink(missing_ok=True)
+                    self.proc.stdin.write(f"ENCRGB {rgb_file.name} {w} {h} {out.name}\n")
+                    self.proc.stdin.flush()
+                    try:
+                        line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+                    except RuntimeError as e:                 # silent for VISION_ENCODE_S: the encoder was ended (#1317)
+                        self.stopped = True                   # alive() is False, so the next request starts it again
+                        raise ValueError(str(e)) from None
+                finally:                                                   # #352: also when the encoder's pipe is gone
+                    rgb_file.unlink(missing_ok=True)
+                    if predecoded_item is not None and predecoded_item.rgb_path == rgb_file:
+                        predecoded_item.rgb_path = None
+            else:
+                img = self.dir / f"{key}.img"
+                img.write_bytes(data)
+                try:
+                    self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
+                    self.proc.stdin.flush()
+                    try:
+                        line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+                        if line.startswith("ERR cannot read the image"):
+                            converted = self.normalize(data, force=True)
+                            if converted != data:
+                                img.write_bytes(converted)
+                                self.proc.stdin.write(f"ENC {img.name} {out.name}\n")
+                                self.proc.stdin.flush()
+                                line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+                    except RuntimeError as e:                 # silent for VISION_ENCODE_S: the encoder was ended (#1317)
+                        self.stopped = True                   # alive() is False, so the next request starts it again
+                        raise ValueError(str(e)) from None
+                finally:                                                   # #352: also when the encoder's pipe is gone
+                    img.unlink(missing_ok=True)
             if not line.startswith("OK"):
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
@@ -4035,13 +4677,8 @@ class Vision:
             self._remember_raw(raw_key, key)
             self.warn_if_over_limit(self.cache[key][1])
             if not self.cache_batches:
-                limit = self._cache_limit()
-                held = {str(p) for p in keep} | {str(out)} | set(self._pinned_map())
-                for old in list(self.cache):                           # oldest first, but never one still in use
-                    if len(self.cache) <= limit:
-                        break
-                    if str(self.cache[old][0]) not in held:
-                        self._evict_key(old)
+                held = {str(p) for p in keep} | {str(out)}
+                self._trim_cache(held=held)
             return self.cache[key]
 
     def warn_if_over_limit(self, tokens: int) -> None:
@@ -6474,98 +7111,107 @@ class Service:
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
             # same FIFO as the requests.
+        predecoded = None
+        if (images and hasattr(self.vision, "predecode_for_batch")
+                and hasattr(self.vision, "_shm_active") and self.vision._shm_active()):
+            predecoded = self.vision.predecode_for_batch(images, cancel=cancel, prehashed=req_digests)
         image_token_counts = None
-        with (self._turn(cancel) if images else contextlib.nullcontext()), \
-                (self.vision.batch() if images and hasattr(self.vision, "batch") else contextlib.nullcontext()):
-            if images:
-                try:
-                    if hasattr(self.vision, "resolve_or_encode_all"):
-                        encoded = self.vision.resolve_or_encode_all(
-                            images, on_miss=self._vision_up, cancel=cancel, prehashed=req_digests)
-                    else:
-                        if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
-                            self._vision_up()
-                        encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                                   else [self.vision.encode(src) for src in images])
-                finally:
-                    self.last_image_at = time.time()
-                # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
-                # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
-                # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
-                literal = self.tok.encode(IMAGE_PAD, parse_special=False)
-                image_token_counts = [cnt for _, cnt in encoded]
-                ids = self._expand_image_pads(ids, image_token_counts, pad, start, literal, exact=True)
-            ctx = self.engine.max_context
-            if ctx <= 0:
-                if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
-                    raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-                # a failed restart leaves max_context 0: check against the last known context, so the request reaches
-                # run() - which starts the engine again - instead of failing with "exceeds the context (0)" forever
-                ctx = getattr(self.engine, "known_ctx", 0)
-                if ctx <= 0:
-                    raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-            room = ctx - CTX_SLACK - len(ids)
-            if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
-                if room < 1:
-                    # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
-                    # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
-                    self.forget_prompt(encoded_ids)
-                    raise ContextOverflow("request exceeds the context window: "
-                                          f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
-                                          f"({ctx}); requests are never truncated", prompt=len(ids), context=ctx)
-                max_new = room
-            elif max_new > room:
-                floor = fit_floor(ctx)
-                req_floor = req.get("strata_min_completion_tokens") if isinstance(req, dict) else None
-                if isinstance(req_floor, int) and not isinstance(req_floor, bool) and req_floor > 0:
-                    floor = max(floor, min(req_floor, max(floor, ctx // 4)))
-                if self.fit_max_tokens and room < floor:
-                    # #5924: a clamp to a few hundred tokens left a thinking model no room to answer (or to write a tool
-                    # call); agents resent the turn and wrote the same truncated sentence again and again.  The context is
-                    # all but full: a 400 that says so makes the client compact (Claude Code reads "prompt is too long").
-                    self.forget_prompt(encoded_ids)
-                    raise ContextOverflow("request exceeds the context window: "
-                                          f"the prompt ({len(ids)} tokens) leaves {max(0, room)} of the {ctx}-token "
-                                          f"context, fewer than the {floor} an answer needs; Strata never truncates "
-                                          f"requests. Shorten the conversation, or send max_tokens {max(0, room)} or less",
-                                          prompt=len(ids), context=ctx, max_new=max_new, min_room=floor)
-                if not self.fit_max_tokens:
-                    self.forget_prompt(encoded_ids)
-                    raise ContextOverflow("request exceeds the context window: "
-                                          f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
-                                          f"({ctx}); requests are never truncated. Send a smaller "
-                                          f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
-                                          "model's strata-<model>.json to shorten it to the room left (#545)",
-                                          prompt=len(ids), context=ctx, max_new=max_new)
-                print(f"[strata] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
-                      f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
-                max_new = max(1, room)          # a shorter completion beats a 400 (the default)
-            if images:
-                # The request's images for GENI, written once nothing above refuses the request: one refused after it
-                # (the engine starting, no room) left it in the vision directory for good, one more for every retry of
-                # a 503.  run() deletes it (and unpins referenced `.sve` files); drop_embeddings() if run() never starts.
-                paths = [p for p, _ in encoded]
-                # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
-                # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
-                # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
-                self.embeddings.keys = [Path(p).stem[:16] for p in paths]
-                use_sve_list = (str((getattr(self.engine, "info", None) or {}).get("sve_list")) == "1"
-                                and hasattr(self.vision, "pin_files"))
-                if use_sve_list:
-                    manifest_est = 10 + sum(len(os.path.abspath(str(p))) + 1 for p in paths)
-                    combined = combined_embeddings_path(self.vision.dir, manifest_est)
-                    self.embeddings.path = combined
-                    self.embeddings.pinned_paths = self.vision.pin_files(paths)
+        try:
+            with (self._turn(cancel) if images else contextlib.nullcontext()), \
+                    (self.vision.batch() if images and hasattr(self.vision, "batch") else contextlib.nullcontext()):
+                if images:
                     try:
-                        write_sve_list(combined, paths)
-                    except BaseException:
-                        self.drop_embeddings()
-                        raise
-                else:
-                    combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p in paths))
-                    self.embeddings.path = combined             # first, so a half-written one is found as well
-                    self.embeddings.pinned_paths = None
-                    write_temporary(combined, paths)
+                        if hasattr(self.vision, "resolve_or_encode_all"):
+                            encoded = self.vision.resolve_or_encode_all(
+                                images, on_miss=self._vision_up, cancel=cancel, prehashed=req_digests,
+                                predecoded=predecoded)
+                        else:
+                            if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                                self._vision_up()
+                            encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                                       else [self.vision.encode(src) for src in images])
+                    finally:
+                        self.last_image_at = time.time()
+                    # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
+                    # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
+                    # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
+                    literal = self.tok.encode(IMAGE_PAD, parse_special=False)
+                    image_token_counts = [cnt for _, cnt in encoded]
+                    ids = self._expand_image_pads(ids, image_token_counts, pad, start, literal, exact=True)
+                ctx = self.engine.max_context
+                if ctx <= 0:
+                    if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
+                        raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+                    # a failed restart leaves max_context 0: check against the last known context, so the request reaches
+                    # run() - which starts the engine again - instead of failing with "exceeds the context (0)" forever
+                    ctx = getattr(self.engine, "known_ctx", 0)
+                    if ctx <= 0:
+                        raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+                room = ctx - CTX_SLACK - len(ids)
+                if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
+                    if room < 1:
+                        # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
+                        # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
+                        self.forget_prompt(encoded_ids)
+                        raise ContextOverflow("request exceeds the context window: "
+                                              f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
+                                              f"({ctx}); requests are never truncated", prompt=len(ids), context=ctx)
+                    max_new = room
+                elif max_new > room:
+                    floor = fit_floor(ctx)
+                    req_floor = req.get("strata_min_completion_tokens") if isinstance(req, dict) else None
+                    if isinstance(req_floor, int) and not isinstance(req_floor, bool) and req_floor > 0:
+                        floor = max(floor, min(req_floor, max(floor, ctx // 4)))
+                    if self.fit_max_tokens and room < floor:
+                        # #5924: a clamp to a few hundred tokens left a thinking model no room to answer (or to write a tool
+                        # call); agents resent the turn and wrote the same truncated sentence again and again.  The context is
+                        # all but full: a 400 that says so makes the client compact (Claude Code reads "prompt is too long").
+                        self.forget_prompt(encoded_ids)
+                        raise ContextOverflow("request exceeds the context window: "
+                                              f"the prompt ({len(ids)} tokens) leaves {max(0, room)} of the {ctx}-token "
+                                              f"context, fewer than the {floor} an answer needs; Strata never truncates "
+                                              f"requests. Shorten the conversation, or send max_tokens {max(0, room)} or less",
+                                              prompt=len(ids), context=ctx, max_new=max_new, min_room=floor)
+                    if not self.fit_max_tokens:
+                        self.forget_prompt(encoded_ids)
+                        raise ContextOverflow("request exceeds the context window: "
+                                              f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
+                                              f"({ctx}); requests are never truncated. Send a smaller "
+                                              f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
+                                              "model's strata-<model>.json to shorten it to the room left (#545)",
+                                              prompt=len(ids), context=ctx, max_new=max_new)
+                    print(f"[strata] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
+                          f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
+                    max_new = max(1, room)          # a shorter completion beats a 400 (the default)
+                if images:
+                    # The request's images for GENI, written once nothing above refuses the request: one refused after it
+                    # (the engine starting, no room) left it in the vision directory for good, one more for every retry of
+                    # a 503.  run() deletes it (and unpins referenced `.sve` files); drop_embeddings() if run() never starts.
+                    paths = [p for p, _ in encoded]
+                    # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
+                    # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
+                    # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
+                    self.embeddings.keys = [Path(p).stem[:16] for p in paths]
+                    use_sve_list = (str((getattr(self.engine, "info", None) or {}).get("sve_list")) == "1"
+                                    and hasattr(self.vision, "pin_files"))
+                    if use_sve_list:
+                        manifest_est = 10 + sum(len(os.path.abspath(str(p))) + 1 for p in paths)
+                        combined = combined_embeddings_path(self.vision.dir, manifest_est)
+                        self.embeddings.path = combined
+                        self.embeddings.pinned_paths = self.vision.pin_files(paths)
+                        try:
+                            write_sve_list(combined, paths)
+                        except BaseException:
+                            self.drop_embeddings()
+                            raise
+                    else:
+                        combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p in paths))
+                        self.embeddings.path = combined             # first, so a half-written one is found as well
+                        self.embeddings.pinned_paths = None
+                        write_temporary(combined, paths)
+        finally:
+            if predecoded is not None:
+                predecoded.cleanup()
         auto_prefix = False
         inkling_shared_ok = str((getattr(self.engine, "info", None) or {}).get("shared_prefix")) == "1"
         if (req is not None and "strata_prefix" not in req and self.inkling and not had_images and

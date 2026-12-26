@@ -221,6 +221,8 @@
 #else
 #include <unistd.h>
 #include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #if !defined(__APPLE__)   // major() / minor(): <sys/types.h> on macOS
 #include <sys/sysmacros.h>
@@ -19885,6 +19887,27 @@ int main(int argc, char** argv) {
         // continues at p + max(nx, ny).
         constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
         bool mrope_identity = true;
+        int64_t mrope_dirty_end = 0;
+        const bool vision_shm_opt = []() -> bool {
+            auto truthy = [](const char* v) -> bool {
+                if (!v) return false;
+                std::string s(v);
+                const size_t a = s.find_first_not_of(" \t\r\n");
+                if (a == std::string::npos) return false;
+                const size_t b = s.find_last_not_of(" \t\r\n");
+                s = s.substr(a, b - a + 1);
+                for (char& ch : s) ch = (char) std::tolower((unsigned char) ch);
+                return s != "0" && s != "false" && s != "off" && s != "no";
+            };
+            const char* shm = std::getenv("STRATA_VISION_SHM");
+            if (shm != nullptr && shm[0] != '\0') {
+                std::string s(shm);
+                if (s.find_first_not_of(" \t\r\n") != std::string::npos) return truthy(shm);
+            }
+            const char* fast = std::getenv("STRATA_VISION_FAST");
+            if (fast != nullptr && fast[0] != '\0') return truthy(fast);
+            return false;
+        }();
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;
         // ---- #533: VRAM <reserve_mib>, between requests, only with --vram-elastic.  It shrinks the expert cache
@@ -24355,6 +24378,25 @@ int main(int argc, char** argv) {
                 int64_t ny = 0;
                 size_t off = 0;
             };
+            struct MappedSveGuard {
+#if !defined(_WIN32)
+                struct Region {
+                    void* ptr = nullptr;
+                    size_t len = 0;
+                };
+                std::vector<Region> regions;
+                void clear() {
+                    for (const Region& r : regions) {
+                        if (r.ptr && r.ptr != MAP_FAILED && r.len > 0) ::munmap(r.ptr, r.len);
+                    }
+                    regions.clear();
+                }
+                ~MappedSveGuard() { clear(); }
+                MappedSveGuard() = default;
+                MappedSveGuard(const MappedSveGuard&) = delete;
+                MappedSveGuard& operator=(const MappedSveGuard&) = delete;
+#endif
+            } mapped_sves;
             std::vector<ReqImgMeta> req_img_meta;
             bool req_img_lazy = false;
             if (geni || !mrope_identity) {
@@ -24371,9 +24413,14 @@ int main(int argc, char** argv) {
                     mrope_host[(size_t) c * 3 + 1] = (int32_t) h;
                     mrope_host[(size_t) c * 3 + 2] = (int32_t) w;
                 };
+                int64_t upload_cells = cells;
                 if (!geni) {
-                    for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
+                    const int64_t restore_cells = vision_shm_opt ? std::min<int64_t>(cells, mrope_dirty_end) : cells;
+                    for (int64_t c = 0; c < restore_cells; ++c) put(c, c, c, c);
+                    upload_cells = restore_cells;
                 } else {
+                    const int64_t fill_cells = vision_shm_opt ? std::min<int64_t>(cells, n + max_new + 64) : cells;
+                    upload_cells = fill_cells;
                     img_rows.clear();
                     std::FILE* f = std::fopen(emb_path.c_str(), "rb");
                     if (!f) ve = "cannot open " + emb_path;
@@ -24518,34 +24565,44 @@ int main(int argc, char** argv) {
                     }
                     if (ve.empty() && k != req_img_meta.size()) ve = "the embeddings file has more images than the prompt";
                     if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
-                    for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
+                    for (int64_t c = n; ve.empty() && c < fill_cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
                 tr("positions built", (long long) img_rows.size());
                 cudaDeviceSynchronize();
                 tr("device idle");
                 // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
-                auto upload_mrope = [&]() -> bool {
-                    bool ok = cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
+                auto upload_mrope = [&](int64_t count) -> bool {
+                    if (count <= 0) return true;
+                    const size_t bytes = (size_t) count * 3 * sizeof(int32_t);
+                    bool ok = cudaMemcpy(d_mrope, mrope_host.data(), bytes,
                                          cudaMemcpyHostToDevice) == cudaSuccess;
                     for (auto& st : stages) {
                         const strata::core::OnDevice on(st->dev);
                         cudaDeviceSynchronize();
-                        ok = ok && cudaMemcpy(st->mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
+                        ok = ok && cudaMemcpy(st->mrope, mrope_host.data(), bytes,
                                               cudaMemcpyHostToDevice) == cudaSuccess;
                     }
                     return ok;
                 };
-                if (ve.empty() && !upload_mrope()) ve = "the image position upload failed";
+                if (ve.empty() && !upload_mrope(upload_cells)) ve = "the image position upload failed";
                 if (!ve.empty()) {
                     // leave the table as the identity so the next text request is untouched
-                    for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
-                    upload_mrope();
+                    const int64_t restore_cells = vision_shm_opt ? std::min<int64_t>(cells, std::max(mrope_dirty_end, upload_cells)) : cells;
+                    for (int64_t c = 0; c < restore_cells; ++c) put(c, c, c, c);
+                    upload_mrope(restore_cells);
+                    mrope_dirty_end = 0;
                     mrope_identity = true;
                     std::printf("ERR %s\n", ve.c_str());
                     std::fflush(stdout);
                     continue;
                 }
-                mrope_identity = !geni;
+                if (geni) {
+                    mrope_dirty_end = std::max(mrope_dirty_end, upload_cells);
+                    mrope_identity = false;
+                } else {
+                    mrope_dirty_end = 0;
+                    mrope_identity = true;
+                }
             }
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
             bool bad = false;
@@ -26037,55 +26094,111 @@ int main(int argc, char** argv) {
             const int64_t read_from = reread_to > 0 ? 0 : resume;
             if (req_img_lazy) {
                 // Stage 2 (#SVELIST1): read float bodies only for images overlapping [read_from, n).
-                std::unordered_map<std::string, size_t> loaded_off;
-                size_t total_floats = 0;
-                for (const ReqImgMeta& im : req_img_meta) {
-                    if (im.token_pos + im.n <= read_from) continue;
-                    if (loaded_off.emplace(im.path, 0).second)
-                        total_floats += (size_t) im.n * (size_t) g.n_embd;
-                }
-                loaded_off.clear();
-                img_rows.clear();
-                img_rows.reserve(total_floats);
-                std::string le;
-                size_t n_loaded = 0;
-                for (ReqImgMeta& im : req_img_meta) {
-                    if (im.token_pos + im.n <= read_from) continue;
-                    const auto it = loaded_off.find(im.path);
-                    if (it != loaded_off.end()) {
-                        im.off = it->second;
+#if !defined(_WIN32)
+                if (vision_shm_opt) {
+                    img_rows.clear();
+                    mapped_sves.clear();
+                    std::unordered_map<std::string, const float*> mapped_by_path;
+                    std::string le;
+                    size_t n_loaded = 0;
+                    for (const ReqImgMeta& im : req_img_meta) {
+                        if (im.token_pos + im.n <= read_from) continue;
+                        if (mapped_by_path.find(im.path) != mapped_by_path.end()) continue;
+                        int fd = ::open(im.path.c_str(), O_RDONLY);
+                        if (fd < 0) { le = "cannot open " + im.path; break; }
+                        struct stat st{};
+                        if (::fstat(fd, &st) != 0) {
+                            ::close(fd);
+                            le = "cannot open " + im.path;
+                            break;
+                        }
+                        const size_t hdr_bytes = 5 * sizeof(int32_t);
+                        const size_t cnt = (size_t) im.n * (size_t) g.n_embd;
+                        const uint64_t need_bytes = (uint64_t) hdr_bytes + (uint64_t) cnt * sizeof(float);
+                        if (st.st_size < 0 || (uint64_t) st.st_size < need_bytes) {
+                            ::close(fd);
+                            le = "short embeddings file";
+                            break;
+                        }
+                        void* p = ::mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+                        ::close(fd);
+                        if (p == MAP_FAILED) {
+                            le = "cannot map " + im.path;
+                            break;
+                        }
+                        mapped_sves.regions.push_back({p, (size_t) st.st_size});
+                        mapped_by_path.emplace(im.path, reinterpret_cast<const float*>(static_cast<const char*>(p) + hdr_bytes));
+                        ++n_loaded;
+                    }
+                    if (!le.empty()) {
+                        mapped_sves.clear();
+                        sp.embd_rows = nullptr;
+                        release_main_shared_kv();
+                        std::printf("ERR %s\n", le.c_str());
+                        std::fflush(stdout);
                         continue;
                     }
-                    std::FILE* sf = std::fopen(im.path.c_str(), "rb");
-                    if (!sf) { le = "cannot open " + im.path; break; }
-                    if (std::fseek(sf, (long) (5 * sizeof(int32_t)), SEEK_SET) != 0) {
-                        std::fclose(sf);
-                        le = "short embeddings file";
-                        break;
+                    for (const ReqImgMeta& im : req_img_meta) {
+                        if (im.token_pos + im.n <= read_from) continue;
+                        const float* base = mapped_by_path.at(im.path);
+                        for (int64_t j = 0; j < im.n; ++j)
+                            row_ptr[(size_t) (im.token_pos + j)] = base + (size_t) j * (size_t) g.n_embd;
                     }
-                    const size_t off = img_rows.size(), cnt = (size_t) im.n * (size_t) g.n_embd;
-                    img_rows.resize(off + cnt);
-                    const size_t got = std::fread(img_rows.data() + off, sizeof(float), cnt, sf);
-                    std::fclose(sf);
-                    if (got != cnt) { le = "short embeddings file"; break; }
-                    im.off = off;
-                    loaded_off.emplace(im.path, off);
-                    ++n_loaded;
-                }
-                if (!le.empty()) {
+                    sp.embd_rows = row_ptr.data();
+                    tr("lazy images mapped", (long long) n_loaded, (long long) req_img_meta.size());
+                } else
+#endif
+                {
+                    std::unordered_map<std::string, size_t> loaded_off;
+                    size_t total_floats = 0;
+                    for (const ReqImgMeta& im : req_img_meta) {
+                        if (im.token_pos + im.n <= read_from) continue;
+                        if (loaded_off.emplace(im.path, 0).second)
+                            total_floats += (size_t) im.n * (size_t) g.n_embd;
+                    }
+                    loaded_off.clear();
                     img_rows.clear();
-                    release_main_shared_kv();
-                    std::printf("ERR %s\n", le.c_str());
-                    std::fflush(stdout);
-                    continue;
+                    img_rows.reserve(total_floats);
+                    std::string le;
+                    size_t n_loaded = 0;
+                    for (ReqImgMeta& im : req_img_meta) {
+                        if (im.token_pos + im.n <= read_from) continue;
+                        const auto it = loaded_off.find(im.path);
+                        if (it != loaded_off.end()) {
+                            im.off = it->second;
+                            continue;
+                        }
+                        std::FILE* sf = std::fopen(im.path.c_str(), "rb");
+                        if (!sf) { le = "cannot open " + im.path; break; }
+                        if (std::fseek(sf, (long) (5 * sizeof(int32_t)), SEEK_SET) != 0) {
+                            std::fclose(sf);
+                            le = "short embeddings file";
+                            break;
+                        }
+                        const size_t off = img_rows.size(), cnt = (size_t) im.n * (size_t) g.n_embd;
+                        img_rows.resize(off + cnt);
+                        const size_t got = std::fread(img_rows.data() + off, sizeof(float), cnt, sf);
+                        std::fclose(sf);
+                        if (got != cnt) { le = "short embeddings file"; break; }
+                        im.off = off;
+                        loaded_off.emplace(im.path, off);
+                        ++n_loaded;
+                    }
+                    if (!le.empty()) {
+                        img_rows.clear();
+                        release_main_shared_kv();
+                        std::printf("ERR %s\n", le.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    for (const ReqImgMeta& im : req_img_meta) {
+                        if (im.token_pos + im.n <= read_from) continue;
+                        for (int64_t j = 0; j < im.n; ++j)
+                            row_ptr[(size_t) (im.token_pos + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
+                    }
+                    sp.embd_rows = row_ptr.data();
+                    tr("lazy images loaded", (long long) n_loaded, (long long) req_img_meta.size());
                 }
-                for (const ReqImgMeta& im : req_img_meta) {
-                    if (im.token_pos + im.n <= read_from) continue;
-                    for (int64_t j = 0; j < im.n; ++j)
-                        row_ptr[(size_t) (im.token_pos + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
-                }
-                sp.embd_rows = row_ptr.data();
-                tr("lazy images loaded", (long long) n_loaded, (long long) req_img_meta.size());
             }
             // STRATA_MTP_ROOM_MIN: opened here, once the reused prefix is known - the threshold counts the tokens this
             // request reads (an agent turn on a long conversation reads a few hundred and gains nothing from the room).

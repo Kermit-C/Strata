@@ -408,6 +408,39 @@ struct VitGpuImpl {
 VitGpu::VitGpu() : impl_(new VitGpuImpl()) {}
 VitGpu::~VitGpu() = default;
 size_t VitGpu::device_bytes() const { return impl_->bytes; }
+bool VitGpu::gpu_prep_enabled() const { return false; }
+bool VitGpu::batch_enabled() const { return false; }
+
+bool VitGpu::encode_u8_batch(const std::vector<BatchU8Item>& items, std::vector<BatchOutItem>& outs, std::string& err) {
+    outs.clear();
+    outs.resize(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (!items[i].src) { err = "batch item has null image"; return false; }
+        if (!encode_u8(*items[i].src, items[i].min_tokens, items[i].max_tokens, items[i].mode,
+                       outs[i].rows, outs[i].nx, outs[i].ny, err))
+            return false;
+    }
+    return true;
+}
+
+bool VitGpu::encode_u8(const ImageU8& src, int min_tokens, int max_tokens, VitResizeMode mode,
+                       std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    if (impl_->layers.empty()) { err = "the tower is not loaded"; return false; }
+    if (src.w <= 0 || src.h <= 0 || src.rgb.size() != (size_t) src.w * src.h * 3) { err = "the picture is empty"; return false; }
+    const Size2 t = prepared_size(src.w, src.h, impl_->g, min_tokens, max_tokens);
+    if (t.w <= 0 || t.h <= 0) { err = "the picture has no usable size"; return false; }
+    ImageU8 r;
+    if (mode == VitResizeMode::Stretch) resize_bicubic(src, r, t.w, t.h);
+    else resize_pad_ceil(src, r, t);
+    PreparedImage prep;
+    prep.w = t.w;
+    prep.h = t.h;
+    const size_t n = (size_t) t.w * t.h;
+    prep.chw.resize(3 * n);
+    for (size_t i = 0; i < n; ++i)
+        for (int c = 0; c < 3; ++c) prep.chw[c * n + i] = ((float) r.rgb[i * 3 + c] / 255.0f - impl_->g.mean[c]) / impl_->g.stdv[c];
+    return encode(prep, rows, nx, ny, err);
+}
 
 bool VitGpu::available(std::string& why) {
     sycl::device d;

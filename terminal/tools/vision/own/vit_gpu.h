@@ -12,13 +12,38 @@
 #include "vit_geometry.h"
 
 #include <cstddef>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace strata_vit {
 
+// Opt-in feature flag helper: explicit env var wins; else STRATA_VISION_FAST=1 enables `fast_default`; else false (byte-identical default).
+inline bool vit_env_flag(const char* name, bool fast_default) {
+    if (name) {
+        const char* val = std::getenv(name);
+        if (val && val[0] != '\0') return std::atoi(val) != 0;
+    }
+    const char* fast = std::getenv("STRATA_VISION_FAST");
+    if (fast && fast[0] != '\0' && std::atoi(fast) != 0) return fast_default;
+    return false;
+}
+
 struct VitGpuImpl;
+
+struct BatchU8Item {
+    const ImageU8* src = nullptr;
+    int min_tokens = 0;
+    int max_tokens = 0;
+    VitResizeMode mode = VitResizeMode::Pad;
+};
+
+struct BatchOutItem {
+    std::vector<float> rows;
+    int nx = 0;
+    int ny = 0;
+};
 
 // This tower is the picture reader on every GPU (own-stack step 6, 0.2.16): the rules that kept llama.cpp's mtmd reader on Pascal 6.1 / 6.2 (GTX 10, P40) and on
 // Windows HIP cards other than gfx1151 are gone with mtmd itself (owner 11-11: our own code the default where its accuracy gates pass, even where it is slower).
@@ -65,6 +90,21 @@ public:
 
     // Same contract as VitRef::encode.
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+
+    // Encodes directly from raw RGB8 (GPU-side Pillow-exact bicubic resize + normalize + 2x2 patchify when gpu_prep_enabled(),
+    // falling back to CPU resize/normalize + encode otherwise).
+    bool encode_u8(const ImageU8& src, int min_tokens, int max_tokens, VitResizeMode mode,
+                   std::vector<float>& rows, int& nx, int& ny, std::string& err);
+
+    // True when GPU-side preprocessing (STRATA_VIT_GPU_PREP / STRATA_VISION_FAST) is active on this backend.
+    bool gpu_prep_enabled() const;
+
+    // True when true varlen multi-image batching (STRATA_VIT_BATCH / STRATA_VISION_FAST) is active on this backend.
+    bool batch_enabled() const;
+
+    // Encodes multiple raw RGB8 images, packing them into varlen micro-batches when batch_enabled() is true
+    // (or falling back to single-image encode_u8 per item otherwise).
+    bool encode_u8_batch(const std::vector<BatchU8Item>& items, std::vector<BatchOutItem>& outs, std::string& err);
 
     // Bytes of device memory held now (weights + work buffers).
     size_t device_bytes() const;

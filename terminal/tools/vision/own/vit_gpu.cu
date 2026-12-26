@@ -56,8 +56,12 @@
 #define VIT_SHFL_XOR(v, m) __shfl_xor((v), (m))
 #else
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <map>
+#include <tuple>
+#include "vit_gpu_fa.cuh"
 #define VIT_COMPUTE_32F CUBLAS_COMPUTE_32F
 #define VIT_GEMM_DEFAULT CUBLAS_GEMM_DEFAULT
 #define VIT_SHFL_XOR(v, m) __shfl_xor_sync(0xffffffffu, (v), (m))
@@ -83,6 +87,7 @@ struct DevW {            // a weight matrix [rows = out][cols = in] on the devic
 
 struct DevLayer {
     float *ln1_w = nullptr, *ln1_b = nullptr, *ln2_w = nullptr, *ln2_b = nullptr, *qkv_b = nullptr, *o_b = nullptr, *up_b = nullptr, *down_b = nullptr;
+    uint16_t* up_b16 = nullptr;   // F16 copy of up_b for cuBLASLt fused GELU_BIAS (allocated only when STRATA_VIT_CUBLASLT is active)
     DevW qkv, o, up, down;
 };
 
@@ -270,12 +275,13 @@ __global__ void k_cast(const float* __restrict__ in, size_t n, void* out, int ki
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) store_kind(out, i, in[i], kind);
 }
 
-#if defined(STRATA_VIT_HIP)
-// n 16-bit values (K_F16: F16, else BF16) to float32 (STRATA_VIT_HPA16: a product computed with float32 accumulation and a 16-bit result, widened back)
+// n 16-bit values (K_F16: F16, else BF16) to float32 (HIP STRATA_VIT_HPA16 / CUDA STRATA_VIT_GEMM_F16ACC)
 __global__ void k_widen16(const uint16_t* __restrict__ in, size_t n, float* __restrict__ out, int kind) {
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
         out[i] = kind == K_F16 ? __half2float(__ushort_as_half(in[i])) : __uint_as_float((uint32_t) in[i] << 16);
 }
+
+#if defined(STRATA_VIT_HIP)
 
 // The fused attention for gfx11 (RDNA3 / RDNA3.5: gfx1100-1103, gfx1150, gfx1151; STRATA_VIT_FA=1): S = Q K^T, the softmax and O = P V of a chunk of queries for
 // every head in one launch, flash-attention style, with the gfx11 WMMA instruction (16x16x16, F16 in, float32 accumulate, wave32).  One block = 4 waves =
@@ -433,6 +439,295 @@ __global__ void k_dequant_q8_0_f16(const uint8_t* __restrict__ src, uint16_t* __
     }
 }
 
+#if !defined(STRATA_VIT_HIP)
+// ---- CUDA fast-path kernels (STRATA_VIT_FULL_BATCH / STRATA_VIT_GPU_PREP / STRATA_VIT_BATCH, opt-in) ----
+
+// Per-image patch-range & grid metadata for varlen multi-image batching.
+struct BatchImgMeta {
+    int patch_off;
+    int pw;
+    int ph;
+    int nbx;
+};
+
+__device__ __forceinline__ int find_batch_img(const BatchImgMeta* __restrict__ meta, int B, int t) {
+    int lo = 0, hi = B;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (meta[mid].patch_off <= t) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+// Varlen patch post-processing: x[t] += patch bias + per-image bilinearly resized position embedding.
+__global__ void k_patch_post_varlen(float* __restrict__ x, const float* __restrict__ bias, const float* __restrict__ pos, int G,
+                                    const BatchImgMeta* __restrict__ meta, int B, int D) {
+    const int t = blockIdx.x;
+    const int bi = find_batch_img(meta, B, t);
+    const BatchImgMeta im = meta[bi];
+    const int lt = t - im.patch_off;
+    const int b = lt / 4, r = lt % 4;
+    const int ty = 2 * (b / im.nbx) + r / 2, tx = 2 * (b % im.nbx) + r % 2;
+    float sfx = (float) im.pw / G, sfy = (float) im.ph / G;
+    if (im.pw > 1 && G > 1) sfx = (float) (im.pw - 1) / (G - 1);
+    if (im.ph > 1 && G > 1) sfy = (float) (im.ph - 1) / (G - 1);
+    const float fy = (float) ty / sfy, fx = (float) tx / sfx;
+    int y0 = (int) floorf(fy), x0 = (int) floorf(fx), y1 = y0 + 1, x1 = x0 + 1;
+    y0 = max(0, min(y0, G - 1)); y1 = max(0, min(y1, G - 1));
+    x0 = max(0, min(x0, G - 1)); x1 = max(0, min(x1, G - 1));
+    const float dy = fmaxf(0.0f, fminf(fy - (float) y0, 1.0f)), dx = fmaxf(0.0f, fminf(fx - (float) x0, 1.0f));
+    const float* a = pos + ((size_t) y0 * G + x0) * D;
+    const float* bb = pos + ((size_t) y0 * G + x1) * D;
+    const float* c = pos + ((size_t) y1 * G + x0) * D;
+    const float* d = pos + ((size_t) y1 * G + x1) * D;
+    float* xr = x + (size_t) t * D;
+    for (int i = threadIdx.x; i < D; i += blockDim.x)
+        xr[i] += bias[i] + (a[i] * (1 - dx) * (1 - dy) + bb[i] * dx * (1 - dy) + c[i] * (1 - dx) * dy + d[i] * dx * dy);
+}
+
+// Varlen precomputed 2D rotary cos/sin tables [N_total][hd/2] for all images in one launch.
+__global__ void k_build_rope_2d_varlen(float* __restrict__ cos_out, float* __restrict__ sin_out,
+                                       int N_total, const BatchImgMeta* __restrict__ meta, int B, int hd, float theta_scale) {
+    const int t = blockIdx.x;
+    if (t >= N_total) return;
+    const int bi = find_batch_img(meta, B, t);
+    const BatchImgMeta im = meta[bi];
+    const int lt = t - im.patch_off;
+    const int half = hd / 2, quarter = hd / 4;
+    const int b = lt / 4, r = lt % 4;
+    const int ty = 2 * (b / im.nbx) + r / 2, tx = 2 * (b % im.nbx) + r % 2;
+    float* co = cos_out + (size_t) t * half;
+    float* so = sin_out + (size_t) t * half;
+    for (int j = threadIdx.x; j < half; j += blockDim.x) {
+        const float freq = powf(theta_scale, (float) (j % quarter));
+        float sn, cs;
+        sincosf((float) (j < quarter ? ty : tx) * freq, &sn, &cs);
+        co[j] = cs;
+        so[j] = sn;
+    }
+}
+
+// Precomputes 2D rotary cos/sin tables [N][hd/2] once per image (bit-identical to k_qkv_rope).
+__global__ void k_build_rope_2d(float* __restrict__ cos_out, float* __restrict__ sin_out,
+                                int N, int nbx, int hd, float theta_scale) {
+    const int t = blockIdx.x;
+    if (t >= N) return;
+    const int half = hd / 2, quarter = hd / 4;
+    const int b = t / 4, r = t % 4;
+    const int ty = 2 * (b / nbx) + r / 2, tx = 2 * (b % nbx) + r % 2;
+    float* co = cos_out + (size_t) t * half;
+    float* so = sin_out + (size_t) t * half;
+    for (int j = threadIdx.x; j < half; j += blockDim.x) {
+        const float freq = powf(theta_scale, (float) (j % quarter));
+        float sn, cs;
+        sincosf((float) (j < quarter ? ty : tx) * freq, &sn, &cs);
+        co[j] = cs;
+        so[j] = sn;
+    }
+}
+
+// QKV bias + precomputed 2D RoPE -> F16 q, k, v (zero powf/sincosf per layer).
+__global__ void k_qkv_rope_precomp(const float* __restrict__ y, const float* __restrict__ bias,
+                                   const float* __restrict__ rope_cos, const float* __restrict__ rope_sin,
+                                   int row0, int heads, int hd, float qscale,
+                                   uint16_t* __restrict__ q, uint16_t* __restrict__ k, uint16_t* __restrict__ v) {
+    const int t = row0 + blockIdx.x, D = heads * hd, half = hd / 2;
+    const float* yr = y + (size_t) blockIdx.x * 3 * D;
+    const float* co = rope_cos + (size_t) t * half;
+    const float* so = rope_sin + (size_t) t * half;
+    for (int i = threadIdx.x; i < 2 * heads * half; i += blockDim.x) {
+        const int part = i / (heads * half), rem = i % (heads * half), h = rem / half, j = rem % half;
+        const int base = part * D + h * hd;
+        const float a = yr[base + j] + bias[base + j], c = yr[base + j + half] + bias[base + j + half];
+        const float cs = co[j], sn = so[j];
+        uint16_t* dst = (part == 0 ? q : k) + (size_t) t * D + h * hd;
+        const float sc = part == 0 ? qscale : 1.0f;
+        dst[j] = f_to_f16bits((a * cs - c * sn) * sc);
+        dst[j + half] = f_to_f16bits((a * sn + c * cs) * sc);
+    }
+    for (int e = threadIdx.x; e < D; e += blockDim.x)
+        v[(size_t) t * D + e] = f_to_f16bits(yr[2 * D + e] + bias[2 * D + e]);
+}
+
+// Fused residual add + LayerNorm + 16-bit cast:
+//   x[r] += y[r] + res_bias;
+//   out[r] = cast_kind(LayerNorm(x[r]) * ln_w + ln_b).
+__global__ void k_add_bias_res_ln_cast(float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ res_bias,
+                                       const float* __restrict__ ln_w, const float* __restrict__ ln_b, float eps, int D,
+                                       void* out, int kind) {
+    const size_t base = (size_t) blockIdx.x * D;
+    float* xr = x + base;
+    const float* yr = y + base;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        const float val = xr[i] + (yr[i] + res_bias[i]);
+        xr[i] = val;
+        s += val;
+    }
+    const float mean = block_sum(s) / (float) D;
+    float v = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        const float d = xr[i] - mean;
+        v += d * d;
+    }
+    const float scale = rsqrtf(block_sum(v) / (float) D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x)
+        store_kind(out, base + i, (xr[i] - mean) * scale * ln_w[i] + ln_b[i], kind);
+}
+
+// Pillow-exact 22-bit fixed-point bicubic resize kernels (horizontal + vertical passes over RGB8).
+constexpr int kGpuPrepPrecBits = 22;
+
+__device__ __forceinline__ uint8_t clip_fixed_u8(int64_t acc) {
+    const int64_t v = acc >> kGpuPrepPrecBits;
+    return v < 0 ? (uint8_t) 0 : (v > 255 ? (uint8_t) 255 : (uint8_t) v);
+}
+
+__global__ void k_resize_x_u8(const uint8_t* __restrict__ src, int in_w, int h, uint8_t* __restrict__ dst, int out_w,
+                              const int32_t* __restrict__ first, const int32_t* __restrict__ count,
+                              const int32_t* __restrict__ w_taps, int stride) {
+    const int o = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (o >= out_w || y >= h) return;
+    const int lo = first[o];
+    const int n = count[o];
+    const int32_t* k = w_taps + (size_t) o * stride;
+    const uint8_t* p = src + ((size_t) y * in_w + lo) * 3;
+    int64_t a0 = (int64_t) 1 << (kGpuPrepPrecBits - 1), a1 = a0, a2 = a0;
+    for (int i = 0; i < n; ++i) {
+        const int64_t ki = k[i];
+        a0 += (int64_t) p[3 * i + 0] * ki;
+        a1 += (int64_t) p[3 * i + 1] * ki;
+        a2 += (int64_t) p[3 * i + 2] * ki;
+    }
+    uint8_t* out = dst + ((size_t) y * out_w + o) * 3;
+    out[0] = clip_fixed_u8(a0);
+    out[1] = clip_fixed_u8(a1);
+    out[2] = clip_fixed_u8(a2);
+}
+
+__global__ void k_resize_y_u8(const uint8_t* __restrict__ src, int w, int in_h, uint8_t* __restrict__ dst, int out_h,
+                              const int32_t* __restrict__ first, const int32_t* __restrict__ count,
+                              const int32_t* __restrict__ w_taps, int stride) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int o = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || o >= out_h) return;
+    const int lo = first[o];
+    const int n = count[o];
+    const int32_t* k = w_taps + (size_t) o * stride;
+    const size_t rb = (size_t) w * 3;
+    const uint8_t* base = src + (size_t) lo * rb + (size_t) x * 3;
+    int64_t a0 = (int64_t) 1 << (kGpuPrepPrecBits - 1), a1 = a0, a2 = a0;
+    for (int i = 0; i < n; ++i) {
+        const int64_t ki = k[i];
+        const uint8_t* p = base + (size_t) i * rb;
+        a0 += (int64_t) p[0] * ki;
+        a1 += (int64_t) p[1] * ki;
+        a2 += (int64_t) p[2] * ki;
+    }
+    uint8_t* out = dst + (size_t) o * rb + (size_t) x * 3;
+    out[0] = clip_fixed_u8(a0);
+    out[1] = clip_fixed_u8(a1);
+    out[2] = clip_fixed_u8(a2);
+}
+
+// Fused pad + normalize + 2x2 merge-order patchify directly from RGB8 [nh][nw][3] -> float32 [N][3*P*P].
+__global__ void k_rgb_u8_to_patches(const uint8_t* __restrict__ rgb, int nw, int nh, int left, int top,
+                                    int nbx, int P,
+                                    float mean0, float mean1, float mean2,
+                                    float std0, float std1, float std2,
+                                    float* __restrict__ out) {
+    const int t = blockIdx.x;
+    const int b = t / 4, r = t % 4;
+    const int py = 2 * (b / nbx) + r / 2, px = 2 * (b % nbx) + r % 2;
+    const int pp = P * P, K0 = 3 * pp;
+    float* dst = out + (size_t) t * K0;
+    const float means[3] = {mean0, mean1, mean2};
+    const float stds[3] = {std0, std1, std2};
+    for (int idx = threadIdx.x; idx < K0; idx += blockDim.x) {
+        const int c = idx / pp;
+        const int rem = idx % pp;
+        const int ky = rem / P, kx = rem % P;
+        const int sy = py * P + ky - top;
+        const int sx = px * P + kx - left;
+        uint8_t pix = 0;
+        if (sy >= 0 && sy < nh && sx >= 0 && sx < nw)
+            pix = rgb[((size_t) sy * nw + sx) * 3 + c];
+        dst[idx] = ((float) pix / 255.0f - means[c]) / stds[c];
+    }
+}
+
+// Host-side Keys cubic taps (a = -0.5, 22-bit fixed point), using volatile double intermediates to prevent
+// FMA contraction under nvcc/gcc/clang/msvc so weights match image_resize.cpp (-ffp-contract=off) bit-for-bit.
+inline double exact_cubic_weight(double x) {
+    const double a = -0.5;
+    if (x < 0.0) x = -x;
+    if (x < 1.0) {
+        volatile double t = (a + 2.0) * x;
+        t = t - (a + 3.0);
+        t = t * x;
+        t = t * x;
+        return t + 1.0;
+    }
+    if (x < 2.0) {
+        volatile double t = x - 5.0;
+        t = t * x;
+        t = t + 8.0;
+        t = t * x;
+        t = t - 4.0;
+        return t * a;
+    }
+    return 0.0;
+}
+
+struct ExactTaps {
+    int stride = 0;
+    std::vector<int32_t> first;
+    std::vector<int32_t> count;
+    std::vector<int32_t> w;
+};
+
+ExactTaps exact_make_taps(int in_size, int out_size) {
+    ExactTaps t;
+    const double scale = (double) in_size / (double) out_size;
+    const double filter_scale = scale < 1.0 ? 1.0 : scale;
+    const double support = 2.0 * filter_scale;
+    t.stride = (int) std::ceil(support) * 2 + 1;
+    t.first.assign((size_t) out_size, 0);
+    t.count.assign((size_t) out_size, 0);
+    t.w.assign((size_t) out_size * (size_t) t.stride, 0);
+    std::vector<double> real((size_t) t.stride);
+    const double inv_fs = 1.0 / filter_scale;
+    for (int o = 0; o < out_size; ++o) {
+        const volatile double center_v = (o + 0.5) * scale;
+        const double center = center_v;
+        int lo = (int) (center - support + 0.5);
+        if (lo < 0) lo = 0;
+        int hi = (int) (center + support + 0.5);
+        if (hi > in_size) hi = in_size;
+        const int n = hi - lo;
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const volatile double arg = (i + lo - center + 0.5) * inv_fs;
+            const double v = exact_cubic_weight(arg);
+            real[(size_t) i] = v;
+            sum += v;
+        }
+        int32_t* dst = &t.w[(size_t) o * (size_t) t.stride];
+        for (int i = 0; i < n; ++i) {
+            double v = real[(size_t) i];
+            if (sum != 0.0) v = v / sum;
+            const volatile double scaled = v * (double) (1 << kGpuPrepPrecBits);
+            dst[i] = v < 0.0 ? (int32_t) (-0.5 + scaled) : (int32_t) (0.5 + scaled);
+        }
+        t.first[(size_t) o] = lo;
+        t.count[(size_t) o] = n;
+    }
+    return t;
+}
+#endif  // !defined(STRATA_VIT_HIP)
+
 // ---- host side ----
 uint16_t host_f32_to_bf16(float f) {
     uint32_t u;
@@ -461,6 +756,7 @@ struct VitGpuImpl {
     size_t n_weight_allocs = 0;
 
     float *patch_w = nullptr, *patch_b = nullptr, *pos = nullptr, *post_w = nullptr, *post_b = nullptr, *mm0_b = nullptr, *mm2_b = nullptr;
+    uint16_t* mm0_b16 = nullptr;      // F16 copy of mm0_b for cuBLASLt fused GELU_BIAS (allocated only when STRATA_VIT_CUBLASLT is active)
     DevW mm0, mm2;
     std::vector<DevLayer> layers;
     bool q8_expand = false;           // STRATA_VIT_Q8_EXPAND=1: opt out of compact Q8_0 weight storage (#6470)
@@ -655,6 +951,211 @@ struct VitGpuImpl {
     uint16_t *d_y16 = nullptr, *d_pv16 = nullptr;     // the 16-bit results (sized with the work buffers when the switch is on)
     size_t y16_elems = 0, pv16_elems = 0;
 #endif
+#if !defined(STRATA_VIT_HIP)
+    // Opt-in CUDA fast-path switches (default false unless STRATA_VISION_FAST=1 or explicit env var).
+    bool cuda_fa = false;       // STRATA_VIT_CUDA_FA: Tensor Core FlashAttention (vit_gpu_fa.cuh, sm_75+)
+    bool fa_f16acc = false;     // STRATA_VIT_FA_F16ACC: 2x GeForce rate FP16 per-tile MMA accum in FlashAttention (sm_80+)
+    bool full_batch = false;    // STRATA_VIT_FULL_BATCH: arena aliasing + large R + precomp 2D RoPE + fused res/LN + pinned staging
+    bool gpu_prep = false;      // STRATA_VIT_GPU_PREP: GPU-side Pillow-exact bicubic resize + normalize + 2x2 patchify
+    bool use_cublaslt = false;  // STRATA_VIT_CUBLASLT: cuBLASLt fused GELU_BIAS (F16 out) for ffn_up & mm0 + 32 MiB workspace
+    bool gemm_f16acc = false;   // STRATA_VIT_GEMM_F16ACC: opt-in CUBLAS_COMPUTE_16F (default OFF even under STRATA_VISION_FAST=1)
+    bool batch_on = false;      // STRATA_VIT_BATCH: true varlen multi-image batching
+    int batch_max_patches = 8192;  // STRATA_VIT_BATCH_MAX_PATCHES: micro-batch cap (keeps VRAM <= 1,090 MiB)
+    bool batch_max_patches_env = false;
+    bool rows_env = false;      // STRATA_VIT_ROWS was explicitly set
+    long long cuda_fa_units = 1LL << 31;  // max query * key * head triples per FlashAttention launch (single launch for N <= 11500)
+    float *d_rope_cos = nullptr, *d_rope_sin = nullptr;  // precomputed 2D RoPE [N][HD/2]
+    void* d_arena = nullptr;
+    size_t arena_bytes = 0;
+    void* d_prep_buf = nullptr;           // fallback GPU prep scratch when !full_batch or huge source image
+    size_t prep_buf_bytes = 0;
+    void* d_batch_aux = nullptr;          // tiny reusable device buffer for BatchImgMeta + FaBlockDesc (< 32 KB)
+    size_t batch_aux_bytes = 0;
+    uint8_t* h_pin_u8 = nullptr;          // reusable pinned host buffer for uint8 H2D
+    size_t h_pin_u8_bytes = 0;
+    float* h_pin_f32 = nullptr;           // reusable pinned host buffer for FP32 H2D/D2H
+    size_t h_pin_f32_elems = 0;
+
+    // cuBLAS / cuBLASLt shared 32 MiB workspace and cached fused GELU_BIAS plans.
+    struct CudaLtPlan {
+        bool ok = false;
+        cublasLtMatmulAlgo_t algo{};
+        cublasLtMatmulDesc_t op = nullptr;
+        cublasLtMatrixLayout_t a = nullptr, b = nullptr, d = nullptr;
+    };
+    using CudaLtKey = std::tuple<int, int, int, int, int>;  // (m, n, k, in_dtype, f16_acc)
+    cublasLtHandle_t cuda_lt = nullptr;
+    void* cuda_lt_ws = nullptr;
+    size_t cuda_lt_ws_bytes = (size_t) 32 << 20;
+    std::map<CudaLtKey, CudaLtPlan> cuda_lt_plans;
+    uint16_t* d_y16_cuda = nullptr;       // allocated only when STRATA_VIT_GEMM_F16ACC=1
+    size_t y16_cuda_elems = 0;
+
+    static void cuda_lt_free_plan(CudaLtPlan& p) {
+        if (p.op) cublasLtMatmulDescDestroy(p.op);
+        if (p.a) cublasLtMatrixLayoutDestroy(p.a);
+        if (p.b) cublasLtMatrixLayoutDestroy(p.b);
+        if (p.d) cublasLtMatrixLayoutDestroy(p.d);
+        p = CudaLtPlan{};
+    }
+
+    void cuda_lt_close() {
+        for (auto& kv : cuda_lt_plans) cuda_lt_free_plan(kv.second);
+        cuda_lt_plans.clear();
+        if (cuda_lt_ws) {
+            (void) cudaFree(cuda_lt_ws);
+            bytes -= cuda_lt_ws_bytes;
+            cuda_lt_ws = nullptr;
+        }
+        if (cuda_lt) { cublasLtDestroy(cuda_lt); cuda_lt = nullptr; }
+    }
+
+    void cuda_lt_setup() {
+        if (!full_batch && !use_cublaslt && !gemm_f16acc) return;
+        if (cudaMalloc(&cuda_lt_ws, cuda_lt_ws_bytes) == cudaSuccess) {
+            bytes += cuda_lt_ws_bytes;
+            (void) cublasSetWorkspace(blas, cuda_lt_ws, cuda_lt_ws_bytes);
+        } else {
+            (void) cudaGetLastError();
+            cuda_lt_ws = nullptr;
+        }
+        if (use_cublaslt) {
+            if (!cuda_lt_ws || cublasLtCreate(&cuda_lt) != CUBLAS_STATUS_SUCCESS) {
+                if (cuda_lt) { cublasLtDestroy(cuda_lt); cuda_lt = nullptr; }
+                use_cublaslt = false;
+            }
+        }
+    }
+
+    CudaLtPlan& cuda_lt_gelu_plan(int m, int n, int k, cudaDataType_t in_t, const void* sample_bias, bool f16_acc) {
+        const CudaLtKey key{m, n, k, (int) in_t, f16_acc ? 1 : 0};
+        auto it = cuda_lt_plans.find(key);
+        if (it != cuda_lt_plans.end()) return it->second;
+        CudaLtPlan& p = cuda_lt_plans[key];
+        const cublasOperation_t oa = CUBLAS_OP_T, ob = CUBLAS_OP_N;
+        const cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_GELU_BIAS;
+        const cublasComputeType_t ctype = f16_acc ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F;
+        const cudaDataType_t stype = f16_acc ? CUDA_R_16F : CUDA_R_32F;
+        if (cublasLtMatmulDescCreate(&p.op, ctype, stype) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &oa, sizeof(oa)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &ob, sizeof(ob)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &sample_bias, sizeof(sample_bias)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&p.a, in_t, k, m, k) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&p.b, in_t, k, n, k) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&p.d, CUDA_R_16F, m, n, m) != CUBLAS_STATUS_SUCCESS) {
+            cuda_lt_free_plan(p);
+            return p;
+        }
+        cublasLtMatmulPreference_t pref = nullptr;
+        const size_t ws = cuda_lt_ws_bytes;
+        if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)) == CUBLAS_STATUS_SUCCESS) {
+            cublasLtMatmulHeuristicResult_t r[8];
+            int got = 0;
+            if (cublasLtMatmulAlgoGetHeuristic(cuda_lt, p.op, p.a, p.b, p.d, p.d, pref, 8, r, &got) == CUBLAS_STATUS_SUCCESS) {
+                for (int i = 0; i < got && !p.ok; ++i) {
+                    if (r[i].state == CUBLAS_STATUS_SUCCESS && r[i].workspaceSize <= cuda_lt_ws_bytes) {
+                        p.algo = r[i].algo;
+                        p.ok = true;
+                    }
+                }
+            }
+        }
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        if (!p.ok) cuda_lt_free_plan(p);
+        return p;
+    }
+
+    // Fused y16[M][w.rows] = gelu_tanh(A[M][w.cols] * w^T + bias16), outputting F16 directly via cuBLASLt.
+    // Returns: 1 = ran via cuBLASLt, 0 = fallback to standard GEMM + k_bias_gelu_cast, -1 = hard error (err set).
+    int lt_gemm_gelu_bias(const DevW& w, const void* A, int M, const uint16_t* bias16, uint16_t* out16, std::string& err, bool skip_q8_dequant = false) {
+        if (!use_cublaslt || !cuda_lt || !cuda_lt_ws || !bias16 || round_out) return 0;
+        const cudaDataType_t in_t = dtype(w.kind);
+        if (in_t != CUDA_R_16F) return 0;
+        const void* wp = w.p;
+        if (w.is_q8) {
+            if (!skip_q8_dequant && !dequant_q8(w, err)) return -1;
+            wp = d_q8_f16;
+        }
+        CudaLtPlan& p = cuda_lt_gelu_plan(w.rows, M, w.cols, in_t, bias16, gemm_f16acc);
+        if (!p.ok) return 0;
+        const void* bptr = bias16;
+        if (cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bptr, sizeof(bptr)) != CUBLAS_STATUS_SUCCESS) {
+            cuda_lt_free_plan(p);
+            return 0;
+        }
+        cublasStatus_t s;
+        if (gemm_f16acc) {
+            const __half ah = __float2half_rn(1.0f), bh = __float2half_rn(0.0f);
+            s = cublasLtMatmul(cuda_lt, p.op, &ah, wp, p.a, A, p.b, &bh, out16, p.d, out16, p.d, &p.algo, cuda_lt_ws, cuda_lt_ws_bytes, nullptr);
+        } else {
+            const float af = 1.0f, bf = 0.0f;
+            s = cublasLtMatmul(cuda_lt, p.op, &af, wp, p.a, A, p.b, &bf, out16, p.d, out16, p.d, &p.algo, cuda_lt_ws, cuda_lt_ws_bytes, nullptr);
+        }
+        if (s != CUBLAS_STATUS_SUCCESS) {
+            cuda_lt_free_plan(p);
+            return 0;
+        }
+        return 1;
+    }
+
+    static size_t align256(size_t x) { return (x + 255) & ~(size_t) 255; }
+
+    bool ensure_prep_buf(size_t need, std::string& err) {
+        if (need <= prep_buf_bytes) return true;
+        if (d_prep_buf) {
+            (void) cudaFree(d_prep_buf);
+            bytes -= prep_buf_bytes;
+            d_prep_buf = nullptr;
+            prep_buf_bytes = 0;
+        }
+        void* q = nullptr;
+        const cudaError_t e = cudaMalloc(&q, need);
+        if (e != cudaSuccess) { err = std::string("GPU memory (prep): ") + cudaGetErrorString(e); (void) cudaGetLastError(); return false; }
+        d_prep_buf = q;
+        prep_buf_bytes = need;
+        bytes += need;
+        return true;
+    }
+
+    bool ensure_batch_aux(size_t need, std::string& err) {
+        if (need <= batch_aux_bytes) return true;
+        if (d_batch_aux) {
+            (void) cudaFree(d_batch_aux);
+            bytes -= batch_aux_bytes;
+            d_batch_aux = nullptr;
+            batch_aux_bytes = 0;
+        }
+        void* q = nullptr;
+        const cudaError_t e = cudaMalloc(&q, need);
+        if (e != cudaSuccess) { err = std::string("GPU memory (batch): ") + cudaGetErrorString(e); (void) cudaGetLastError(); return false; }
+        d_batch_aux = q;
+        batch_aux_bytes = need;
+        bytes += need;
+        return true;
+    }
+
+    bool ensure_pin_u8(size_t need) {
+        if (need <= h_pin_u8_bytes) return true;
+        if (h_pin_u8) { (void) cudaFreeHost(h_pin_u8); h_pin_u8 = nullptr; h_pin_u8_bytes = 0; }
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, need, cudaHostAllocDefault) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        h_pin_u8 = (uint8_t*) p;
+        h_pin_u8_bytes = need;
+        return true;
+    }
+
+    bool ensure_pin_f32(size_t elems) {
+        if (elems <= h_pin_f32_elems) return true;
+        if (h_pin_f32) { (void) cudaFreeHost(h_pin_f32); h_pin_f32 = nullptr; h_pin_f32_elems = 0; }
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, elems * sizeof(float), cudaHostAllocDefault) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        h_pin_f32 = (float*) p;
+        h_pin_f32_elems = elems;
+        return true;
+    }
+#endif
 
     // C = alpha * op(A) * op(B), batched, column-major as the BLAS wants it
     bool bgemm(bool ta, bool tb, int m, int n, int k, const void* A, cudaDataType_t at, int lda, long long sa, const void* B, cudaDataType_t bt, int ldb,
@@ -687,6 +1188,13 @@ struct VitGpuImpl {
 #if defined(STRATA_VIT_HIPBLASLT)
         lt_close();
 #endif
+#if !defined(STRATA_VIT_HIP)
+        cuda_lt_close();
+        if (d_prep_buf) (void) cudaFree(d_prep_buf);
+        if (d_batch_aux) (void) cudaFree(d_batch_aux);
+        if (h_pin_u8) (void) cudaFreeHost(h_pin_u8);
+        if (h_pin_f32) (void) cudaFreeHost(h_pin_f32);
+#endif
         for (void* p : allocs) (void) cudaFree(p);
         if (blas) cublasDestroy(blas);
     }
@@ -700,13 +1208,20 @@ struct VitGpuImpl {
         if (!weight) work_bytes += n * sizeof(T);
         return true;
     }
-    bool upload_f32(float*& dst, const Gguf& gg, const std::string& name, std::string& err) {
+    bool upload_f32(float*& dst, const Gguf& gg, const std::string& name, std::string& err, uint16_t** dst_f16 = nullptr) {
         const GgufTensorInfo* t = gg.tensor(name);
         if (!t) { err = "the mmproj file lacks the tensor " + name; return false; }
         std::vector<float> h((size_t) t->nelem());
         if (!gg.read_f32(*t, h.data(), err)) return false;
         if (!alloc(dst, h.size(), err, true)) return false;
-        return cudaMemcpy(dst, h.data(), h.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess || (err = "GPU copy failed", false);
+        if (cudaMemcpy(dst, h.data(), h.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+        if (dst_f16) {
+            std::vector<uint16_t> h16(h.size());
+            for (size_t i = 0; i < h.size(); ++i) h16[i] = host_f32_to_f16(h[i]);
+            if (!alloc(*dst_f16, h16.size(), err, true)) return false;
+            if (cudaMemcpy(*dst_f16, h16.data(), h16.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+        }
+        return true;
     }
     bool upload_matrix(DevW& w, const Gguf& gg, const std::string& name, std::string& err) {
         const GgufTensorInfo* t = gg.tensor(name);
@@ -774,15 +1289,21 @@ struct VitGpuImpl {
     bool trace = false;               // STRATA_TRACE: the per-matrix F16 counts
     static cudaDataType_t dtype(Kind k) { return k == K_F32 ? CUDA_R_32F : (k == K_F16 || k == K_BH || k == K_HF) ? CUDA_R_16F : CUDA_R_16BF; }
 
+    bool dequant_q8(const DevW& w, std::string& err) {
+        if (!w.is_q8) return true;
+        const size_t n = (size_t) w.rows * (size_t) w.cols;
+        k_dequant_q8_0_f16<<<blocks_for(n), 256>>>((const uint8_t*) w.p, d_q8_f16, n / 32);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { err = std::string("the Q8_0 weight dequantization failed: ") + cudaGetErrorString(e); return false; }
+        return true;
+    }
+
     // y[M][N] (float32) = A[M][K] (kind of w) * w^T
-    bool gemm(const DevW& w, const void* A, int M, void* y, cudaDataType_t kind_a, std::string& err) {
+    bool gemm(const DevW& w, const void* A, int M, void* y, cudaDataType_t kind_a, std::string& err, bool skip_q8_dequant = false) {
         const float alpha = 1.0f, beta = 0.0f;
         const void* wp = w.p;
         if (w.is_q8) {
-            const size_t n = (size_t) w.rows * (size_t) w.cols;
-            k_dequant_q8_0_f16<<<blocks_for(n), 256>>>((const uint8_t*) w.p, d_q8_f16, n / 32);
-            const cudaError_t e = cudaGetLastError();
-            if (e != cudaSuccess) { err = std::string("the Q8_0 weight dequantization failed: ") + cudaGetErrorString(e); return false; }
+            if (!skip_q8_dequant && !dequant_q8(w, err)) return false;
             wp = d_q8_f16;
         }
         bool done = false;
@@ -797,6 +1318,17 @@ struct VitGpuImpl {
             if (s != CUBLAS_STATUS_SUCCESS) { err = "the BLAS matrix product failed (status " + std::to_string((int) s) + ")"; return false; }
             const size_t cnt = (size_t) M * w.rows;
             k_widen16<<<blocks_for(cnt), 256>>>(d_y16, cnt, (float*) y, kind_a == CUDA_R_16F ? (int) K_F16 : (int) K_BF16);
+            done = true;
+        }
+#endif
+#if !defined(STRATA_VIT_HIP)
+        if (!done && gemm_f16acc && kind_a == CUDA_R_16F && (size_t) M * w.rows <= y16_cuda_elems) {
+            const __half ah = __float2half_rn(1.0f), bh = __float2half_rn(0.0f);
+            const cublasStatus_t s = cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, w.rows, M, w.cols, &ah, wp, CUDA_R_16F, w.cols, A, CUDA_R_16F, w.cols, &bh,
+                                                  d_y16_cuda, CUDA_R_16F, w.rows, CUBLAS_COMPUTE_16F, VIT_GEMM_DEFAULT);
+            if (s != CUBLAS_STATUS_SUCCESS) { err = "the BLAS matrix product (F16 acc) failed (status " + std::to_string((int) s) + ")"; return false; }
+            const size_t cnt = (size_t) M * w.rows;
+            k_widen16<<<blocks_for(cnt), 256>>>(d_y16_cuda, cnt, (float*) y, (int) K_F16);
             done = true;
         }
 #endif
@@ -827,6 +1359,78 @@ struct VitGpuImpl {
         d_x = d_y = d_ctx = d_out = nullptr;
         d_a = d_f16 = d_q16 = d_k16 = d_v16 = nullptr;
         d_S = nullptr;
+#if !defined(STRATA_VIT_HIP)
+        d_rope_cos = d_rope_sin = nullptr;
+        d_arena = nullptr;
+        arena_bytes = 0;
+        d_y16_cuda = nullptr;
+        y16_cuda_elems = 0;
+        if (full_batch) {
+            // Arena-aliased work buffers (STRATA_VIT_FULL_BATCH):
+            //   Persistent: d_x [N][D], d_rope_cos [N][HD/2], d_rope_sin [N][HD/2] (+ 32 MiB shared cuBLAS/cuBLASLt workspace).
+            //   With cuBLASLt fused GELU_BIAS (F16 out) + single-chunk d_a_qkv aliasing d_v16:
+            //     At N=8192 (1920x1080): Phase 1 = 162 MiB, Phase 4 = 103.25 MiB, Phase 5 = 90 MiB -> arena = 162 MiB!
+            //     Total device_bytes() at N=8192 = ~857 (weights) + 38.25 + 32 (ws) + 162 (arena) = ~1,089 MiB (<= 1,100 MiB)
+            //     with 100% single-chunk full batch across QKV, Attention, O-proj, FFN, and Merger!
+            const size_t HD2 = (size_t) (g.head_dim / 2);
+            const size_t F_ffn = (size_t) g.ffn;
+            const size_t R_qkv_size = rows_env ? std::min<size_t>(N, (size_t) kRows) : std::min<size_t>(N, (size_t) 8192);
+            const size_t R_ffn_size = rows_env ? std::min<size_t>(N, (size_t) kRows) : std::min<size_t>(N, (size_t) (use_cublaslt ? 8192 : 6144));
+            const size_t qkv16_one = align256(N * D * 2);
+            const size_t off_after_qkv16 = std::max(3 * qkv16_one, align256(N * D * 4));
+            const size_t off_ctx = std::max(off_after_qkv16, align256(N * D * 2) + align256(N * D * 4));
+            const size_t ctx_elems = std::max({N * D, N * K0, (N / 4) * (size_t) g.out_dim});
+            const size_t phase0 = align256(N * K0 * 4);
+            // When R_qkv_size == N (single chunk), d_a_qkv aliases d_v16 (dead during QKV GEMM) -> saves N*D*2 (18 MiB at N=8192)!
+            const size_t phase1 = (R_qkv_size == N)
+                                      ? (off_after_qkv16 + align256(N * 3 * D * 4))
+                                      : (off_after_qkv16 + align256(R_qkv_size * D * 2) + align256(R_qkv_size * 3 * D * 4));
+            const size_t phase2_no_s = off_ctx + align256(ctx_elems * 4);
+            size_t phase2 = phase2_no_s;
+            const size_t Np = padded(N);
+            const size_t budget = (N > 16384 && !scores_env) ? kScoreElemsLarge : kScoreElems;
+            if (!cuda_fa) {
+                sp_elems = std::min<size_t>((size_t) g.heads * N * Np, std::max<size_t>(budget, (size_t) g.heads * Np * 64));
+                phase2 = phase2_no_s + align256(sp_elems * 2);
+            } else {
+                sp_elems = 0;
+            }
+            const size_t phase4 = use_cublaslt
+                                      ? (std::max(align256(R_ffn_size * D * 4), align256(R_ffn_size * D * 2)) + align256(R_ffn_size * F_ffn * 2))
+                                      : (std::max(align256(R_ffn_size * D * 4), align256(R_ffn_size * D * 2) + align256(R_ffn_size * F_ffn * 4)) +
+                                         align256(R_ffn_size * F_ffn * 2));
+            const size_t M_cap = std::max<size_t>(1, N / 4);
+            const size_t RM_size = rows_env ? std::max<size_t>(1, std::min<size_t>(M_cap, R_qkv_size / 4)) : std::min<size_t>(M_cap, (size_t) 2048);
+            const size_t off_mm = std::max(off_after_qkv16, align256(M_cap * (size_t) g.out_dim * 4));
+            const size_t phase5 = use_cublaslt
+                                      ? (off_mm + align256(RM_size * 4 * D * 2) + align256(RM_size * (size_t) g.merger_hidden * 2))
+                                      : (off_mm + align256(RM_size * 4 * D * 2) + align256(RM_size * (size_t) g.merger_hidden * 4) +
+                                         align256(RM_size * (size_t) g.merger_hidden * 2));
+            size_t need_arena = std::max({phase0, phase1, phase2, phase4, phase5});
+            uint8_t* arena_ptr = nullptr;
+            bool ok = alloc(d_x, N * D, err, false) && alloc(d_rope_cos, N * HD2, err, false) && alloc(d_rope_sin, N * HD2, err, false);
+            if (ok && !alloc(arena_ptr, need_arena, err, false)) {
+                ok = false;
+                if (!cuda_fa && budget != kScoreElems) {
+                    err.clear();
+                    sp_elems = std::min<size_t>((size_t) g.heads * N * Np, std::max<size_t>(kScoreElems, (size_t) g.heads * Np * 64));
+                    phase2 = phase2_no_s + align256(sp_elems * 2);
+                    need_arena = std::max({phase0, phase1, phase2, phase4, phase5});
+                    ok = alloc(arena_ptr, need_arena, err, false);
+                }
+            }
+            if (ok && gemm_f16acc) {
+                y16_cuda_elems = std::max({R_qkv_size * 3 * D, R_ffn_size * F_ffn, M_cap * (size_t) g.out_dim});
+                ok = alloc(d_y16_cuda, y16_cuda_elems, err, false);
+            }
+            if (!ok) { cap_patches = 0; return false; }
+            d_arena = arena_ptr;
+            arena_bytes = need_arena;
+            d_out = (float*) d_arena;
+            cap_patches = patches;
+            return true;
+        }
+#endif
         // attention by batched GEMMs: scores S (float32) and probabilities P (F16) of a chunk of queries for every head, at most kScoreElems each
         // (a very large picture gets at least 64 queries per chunk, so its many chunks stay few)
         // a score row is padded to a multiple of 8 elements (the product's leading dimension): with an odd row length the BLAS cannot use its tensor-core
@@ -848,6 +1452,15 @@ struct VitGpuImpl {
         y16_elems = pv16_elems = 0;
         if (ok && hpa16) { y16_elems = R * std::max<size_t>(3 * D, F); ok = alloc(d_y16, y16_elems, err, false); }
         if (ok && hpa16_att) { pv16_elems = N * D; ok = alloc(d_pv16, pv16_elems, err, false); }
+#endif
+#if !defined(STRATA_VIT_HIP)
+        if (ok && gemm_f16acc) {
+            y16_cuda_elems = R * std::max<size_t>(3 * D, F);
+            ok = alloc(d_y16_cuda, y16_cuda_elems, err, false);
+        }
+        if (cuda_fa) {
+            sp_elems = 0;   // FlashAttention needs no materialized score buffer d_S
+        } else
 #endif
         if (ok && !alloc(d_S, sp_elems, err, false)) {
             // no room for the large chunk (a small card, or the engine beside the reader): the 16 MB chunk instead, slower, never an error
@@ -894,6 +1507,20 @@ static cudaError_t set_device_retrying(int device) {
 VitGpu::VitGpu() : impl_(new VitGpuImpl()) {}
 VitGpu::~VitGpu() = default;
 size_t VitGpu::device_bytes() const { return impl_->bytes; }
+bool VitGpu::gpu_prep_enabled() const {
+#if !defined(STRATA_VIT_HIP)
+    return impl_->gpu_prep;
+#else
+    return false;
+#endif
+}
+bool VitGpu::batch_enabled() const {
+#if !defined(STRATA_VIT_HIP)
+    return impl_->batch_on && impl_->cuda_fa && impl_->full_batch && impl_->gpu_prep;
+#else
+    return false;
+#endif
+}
 
 bool VitGpu::available(std::string& why) {
     int n = 0;
@@ -925,11 +1552,33 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
 #endif
 #if !defined(STRATA_VIT_HIP)
     bool pascal = false;
-    {   // Pascal (compute capability 6.x): the larger score chunk below; BF16 matrices take K_HF as on every other CUDA card (see bf16_mode)
+    bool can_cuda_fa = false;
+    bool can_fa_f16acc = false;
+    {   // Pascal (compute capability 6.x): the larger score chunk below; BF16 matrices take K_HF as on every other CUDA card (see bf16_mode).
+        // sm_75+ with head_dim <= 96 and head_dim % 8 == 0 is eligible for opt-in CUDA Tensor Core FlashAttention (STRATA_VIT_CUDA_FA).
+        // sm_80+ is eligible for 2x-rate FP16 per-tile MMA accum (STRATA_VIT_FA_F16ACC).
         cudaDeviceProp p;
-        if (cudaGetDeviceProperties(&p, device) == cudaSuccess && p.major == 6) pascal = true;
+        if (cudaGetDeviceProperties(&p, device) == cudaSuccess) {
+            if (p.major == 6) pascal = true;
+            if ((p.major > 7 || (p.major == 7 && p.minor >= 5)) && g.head_dim <= kVitGpuMaxHeadDim && (g.head_dim % 8 == 0))
+                can_cuda_fa = true;
+            if (p.major >= 8 && can_cuda_fa) can_fa_f16acc = true;
+        }
         (void) cudaGetLastError();
     }
+    const bool want_cuda_fa = vit_env_flag("STRATA_VIT_CUDA_FA", true);
+    m.cuda_fa = want_cuda_fa && can_cuda_fa;
+    m.fa_f16acc = m.cuda_fa && can_fa_f16acc && vit_env_flag("STRATA_VIT_FA_F16ACC", true);
+    m.full_batch = vit_env_flag("STRATA_VIT_FULL_BATCH", true);
+    m.gpu_prep = vit_env_flag("STRATA_VIT_GPU_PREP", true);
+    m.use_cublaslt = vit_env_flag("STRATA_VIT_CUBLASLT", true);
+    m.gemm_f16acc = vit_env_flag("STRATA_VIT_GEMM_F16ACC", false);   // default OFF even under STRATA_VISION_FAST=1 (A/B opt-in)
+    m.batch_on = vit_env_flag("STRATA_VIT_BATCH", true);
+    if (const char* e = std::getenv("STRATA_VIT_BATCH_MAX_PATCHES")) {
+        const int v = std::atoi(e);
+        if (v >= 256) { m.batch_max_patches = v; m.batch_max_patches_env = true; }
+    }
+    if (const char* e = std::getenv("STRATA_VIT_FA_UNITS")) { const long long u = std::atoll(e); if (u >= (1LL << 20)) m.cuda_fa_units = u; }
 #else
     {   // gfx1151 (Strix Halo): every product with a 16-bit result and float32 accumulation, BF16 matrices held as F16, so all of them run rocBLAS's tuned
         // HH_HPA kernels (F16 results, 10-bit mantissa).  Strix, 18 pictures at 1,024 tokens: Qwen3.8 0.54-0.83 of mtmd-HIP's time (median 0.66), Qwen3.6
@@ -957,6 +1606,14 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         if (se != cudaSuccess) { err = std::string("cannot use GPU ") + std::to_string(device) + ": " + cudaGetErrorString(se); return false; }
     }
     if (cublasCreate(&m.blas) != CUBLAS_STATUS_SUCCESS) { err = "cannot create the BLAS handle"; return false; }
+#if !defined(STRATA_VIT_HIP)
+    m.cuda_lt_setup();
+    if (m.cuda_fa || m.full_batch || m.gpu_prep || m.use_cublaslt || m.gemm_f16acc || m.batch_on || (want_cuda_fa && !can_cuda_fa))
+        std::fprintf(stderr, "strata-vision: CUDA fast flags: cuda_fa=%s, full_batch=%d, gpu_prep=%d, cublaslt=%d, gemm_f16acc=%d, batch=%d\n",
+                     m.cuda_fa ? (m.fa_f16acc ? "on(f16acc)" : "on(f32acc)") : (want_cuda_fa ? "unavailable(<sm_75 or hd%8!=0)" : "off"),
+                     m.full_batch ? 1 : 0, m.gpu_prep ? 1 : 0, m.use_cublaslt ? 1 : 0, m.gemm_f16acc ? 1 : 0,
+                     (m.batch_on && m.cuda_fa && m.full_batch && m.gpu_prep) ? 1 : 0);
+#endif
 #if defined(STRATA_VIT_HIPBLASLT)
     m.lt_setup();
 #endif
@@ -992,20 +1649,30 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         if (!m.alloc(m.patch_w, w0.size(), err, true)) return false;
         if (cudaMemcpy(m.patch_w, w0.data(), w0.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
     }
+#if !defined(STRATA_VIT_HIP)
+    uint16_t** const mm0_b16_dst = m.use_cublaslt ? &m.mm0_b16 : nullptr;
+#else
+    uint16_t** const mm0_b16_dst = nullptr;
+#endif
     if (!m.upload_f32(m.patch_b, gg, "v.patch_embd.bias", err) || !m.upload_f32(m.pos, gg, "v.position_embd.weight", err) ||
         !m.upload_f32(m.post_w, gg, "v.post_ln.weight", err) || !m.upload_f32(m.post_b, gg, "v.post_ln.bias", err) ||
-        !m.upload_matrix(m.mm0, gg, "mm.0.weight", err) || !m.upload_f32(m.mm0_b, gg, "mm.0.bias", err) ||
+        !m.upload_matrix(m.mm0, gg, "mm.0.weight", err) || !m.upload_f32(m.mm0_b, gg, "mm.0.bias", err, mm0_b16_dst) ||
         !m.upload_matrix(m.mm2, gg, "mm.2.weight", err) || !m.upload_f32(m.mm2_b, gg, "mm.2.bias", err))
         return false;
     m.layers.assign((size_t) g.layers, DevLayer{});
     for (int il = 0; il < g.layers; ++il) {
         DevLayer& L = m.layers[(size_t) il];
         const std::string p = "v.blk." + std::to_string(il) + ".";
+#if !defined(STRATA_VIT_HIP)
+        uint16_t** const up_b16_dst = m.use_cublaslt ? &L.up_b16 : nullptr;
+#else
+        uint16_t** const up_b16_dst = nullptr;
+#endif
         if (!m.upload_f32(L.ln1_w, gg, p + "ln1.weight", err) || !m.upload_f32(L.ln1_b, gg, p + "ln1.bias", err) ||
             !m.upload_f32(L.ln2_w, gg, p + "ln2.weight", err) || !m.upload_f32(L.ln2_b, gg, p + "ln2.bias", err) ||
             !m.upload_matrix(L.qkv, gg, p + "attn_qkv.weight", err) || !m.upload_f32(L.qkv_b, gg, p + "attn_qkv.bias", err) ||
             !m.upload_matrix(L.o, gg, p + "attn_out.weight", err) || !m.upload_f32(L.o_b, gg, p + "attn_out.bias", err) ||
-            !m.upload_matrix(L.up, gg, p + "ffn_up.weight", err) || !m.upload_f32(L.up_b, gg, p + "ffn_up.bias", err) ||
+            !m.upload_matrix(L.up, gg, p + "ffn_up.weight", err) || !m.upload_f32(L.up_b, gg, p + "ffn_up.bias", err, up_b16_dst) ||
             !m.upload_matrix(L.down, gg, p + "ffn_down.weight", err) || !m.upload_f32(L.down_b, gg, p + "ffn_down.bias", err))
             return false;
     }
@@ -1024,7 +1691,15 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     if (pascal && !m.layers.empty() && (m.layers[0].qkv.kind == K_BH || m.layers[0].qkv.kind == K_HF || m.layers[0].qkv.kind == K_F16)) m.kScoreElems = (size_t) 32 << 20;
 #endif
     if (const char* e = std::getenv("STRATA_VIT_REF_ROUND")) m.round_out = std::atoi(e) != 0;
-    if (const char* e = std::getenv("STRATA_VIT_ROWS")) { const int v = std::atoi(e); if (v >= 16) m.kRows = v; }
+    if (const char* e = std::getenv("STRATA_VIT_ROWS")) {
+        const int v = std::atoi(e);
+        if (v >= 16) {
+            m.kRows = v;
+#if !defined(STRATA_VIT_HIP)
+            m.rows_env = true;
+#endif
+        }
+    }
     if (const char* e = std::getenv("STRATA_VIT_SCORES")) { const int v = std::atoi(e); if (v >= 1) { m.kScoreElems = (size_t) v << 20; m.scores_env = true; } }
     // STRATA_VIT_SCORES_LARGE (M elements, a diagnostic): the chunk above 16,384 patches; a size the GPU cannot hold tests the fallback to the default chunk
     if (const char* e = std::getenv("STRATA_VIT_SCORES_LARGE")) { const long v = std::atol(e); if (v >= 1) m.kScoreElemsLarge = (size_t) v << 20; }
@@ -1033,28 +1708,155 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     return m.size_buffers(std::max(max_patches, 16), err);
 }
 
-bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
-    VitGpuImpl& m = *impl_;
+namespace {
+
+#if !defined(STRATA_VIT_HIP)
+struct VarlenBatchCtx {
+    const BatchImgMeta* d_meta = nullptr;
+    const BatchImgMeta* h_meta = nullptr;
+    int B = 0;
+    const FaBlockDesc* d_descs = nullptr;
+    int total_blocks = 0;
+    int n_total = 0;
+    std::vector<BatchOutItem>* outs = nullptr;
+    size_t b0 = 0;
+};
+
+// GPU-side Pillow-exact bicubic resize + fused pad/normalize/2x2 patchify for one RGB8 image,
+// writing directly into `patch_dst` ([pw*ph][3*P*P] float32). `patch_reserve_bytes` is the total
+// live patch-matrix prefix at d_arena[0] so scratch carves cleanly from the free tail of d_arena.
+bool gpu_prep_one_u8(VitGpuImpl& m, const ImageU8& src, Size2 t, VitResizeMode mode,
+                     size_t patch_reserve_bytes, float* patch_dst, std::string& err) {
     const VitGeometry& g = m.g;
-    if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
-    if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
-    if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
+    const int P = g.patch, pw = t.w / P, ph = t.h / P, N = pw * ph, nbx = pw / 2;
+
+    int nw = t.w, nh = t.h, left = 0, top = 0;
+    if (mode != VitResizeMode::Stretch) {
+        const double r = std::min((double) t.w / (double) src.w, (double) t.h / (double) src.h);
+        nw = std::min(t.w, (int) std::ceil((double) src.w * r));
+        nh = std::min(t.h, (int) std::ceil((double) src.h * r));
+        if (nw != t.w || nh != t.h) {
+            left = (t.w - nw) / 2;
+            top = (t.h - nh) / 2;
+        }
+    }
+    const bool need_x = (nw != src.w);
+    const bool need_y = (nh != src.h);
+
+    ExactTaps tx, ty;
+    std::vector<int32_t> taps_packed;
+    size_t off_tx_first = 0, off_tx_count = 0, off_tx_w = 0;
+    size_t off_ty_first = 0, off_ty_count = 0, off_ty_w = 0;
+    auto append_i32 = [&](const std::vector<int32_t>& v) -> size_t {
+        const size_t off = taps_packed.size();
+        taps_packed.insert(taps_packed.end(), v.begin(), v.end());
+        return off;
+    };
+    if (need_x) {
+        tx = exact_make_taps(src.w, nw);
+        off_tx_first = append_i32(tx.first);
+        off_tx_count = append_i32(tx.count);
+        off_tx_w = append_i32(tx.w);
+    }
+    if (need_y) {
+        ty = exact_make_taps(src.h, nh);
+        off_ty_first = append_i32(ty.first);
+        off_ty_count = append_i32(ty.count);
+        off_ty_w = append_i32(ty.w);
+    }
+
+    const size_t src_bytes = VitGpuImpl::align256((size_t) src.w * src.h * 3);
+    const size_t mid_bytes = (need_x && need_y) ? VitGpuImpl::align256((size_t) nw * src.h * 3) : 0;
+    const size_t dst_bytes = (need_x || need_y) ? VitGpuImpl::align256((size_t) nw * nh * 3) : 0;
+    const size_t taps_bytes = VitGpuImpl::align256(taps_packed.size() * sizeof(int32_t));
+    const size_t prep_total = src_bytes + mid_bytes + dst_bytes + taps_bytes;
+
+    uint8_t* prep_base = nullptr;
+    if (m.full_batch && patch_reserve_bytes + prep_total <= m.arena_bytes) {
+        prep_base = (uint8_t*) m.d_arena + patch_reserve_bytes;   // zero extra VRAM!
+    } else {
+        if (!m.ensure_prep_buf(prep_total, err)) return false;
+        prep_base = (uint8_t*) m.d_prep_buf;
+    }
+
+    uint8_t* d_u8_src = prep_base;
+    uint8_t* d_u8_mid = d_u8_src + src_bytes;
+    uint8_t* d_u8_dst = d_u8_mid + mid_bytes;
+    int32_t* d_taps = (int32_t*) (d_u8_dst + dst_bytes);
+
+    const size_t raw_bytes = src.rgb.size();
+    if (m.ensure_pin_u8(raw_bytes)) {
+        std::memcpy(m.h_pin_u8, src.rgb.data(), raw_bytes);
+        if (cudaMemcpy(d_u8_src, m.h_pin_u8, raw_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = std::string("GPU copy failed (u8): ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    } else {
+        if (cudaMemcpy(d_u8_src, src.rgb.data(), raw_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = std::string("GPU copy failed (u8): ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+    if (!taps_packed.empty()) {
+        if (cudaMemcpy(d_taps, taps_packed.data(), taps_packed.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = std::string("GPU copy failed (taps): ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+
+    const uint8_t* d_resized = d_u8_src;
+    if (need_x && !need_y) {
+        const dim3 gx((unsigned) ((nw + 15) / 16), (unsigned) ((src.h + 15) / 16));
+        k_resize_x_u8<<<gx, dim3(16, 16)>>>(d_u8_src, src.w, src.h, d_u8_dst, nw,
+                                            d_taps + off_tx_first, d_taps + off_tx_count, d_taps + off_tx_w, tx.stride);
+        d_resized = d_u8_dst;
+    } else if (!need_x && need_y) {
+        const dim3 gy((unsigned) ((nw + 15) / 16), (unsigned) ((nh + 15) / 16));
+        k_resize_y_u8<<<gy, dim3(16, 16)>>>(d_u8_src, nw, src.h, d_u8_dst, nh,
+                                            d_taps + off_ty_first, d_taps + off_ty_count, d_taps + off_ty_w, ty.stride);
+        d_resized = d_u8_dst;
+    } else if (need_x && need_y) {
+        const dim3 gx((unsigned) ((nw + 15) / 16), (unsigned) ((src.h + 15) / 16));
+        k_resize_x_u8<<<gx, dim3(16, 16)>>>(d_u8_src, src.w, src.h, d_u8_mid, nw,
+                                            d_taps + off_tx_first, d_taps + off_tx_count, d_taps + off_tx_w, tx.stride);
+        const dim3 gy((unsigned) ((nw + 15) / 16), (unsigned) ((nh + 15) / 16));
+        k_resize_y_u8<<<gy, dim3(16, 16)>>>(d_u8_mid, nw, src.h, d_u8_dst, nh,
+                                            d_taps + off_ty_first, d_taps + off_ty_count, d_taps + off_ty_w, ty.stride);
+        d_resized = d_u8_dst;
+    }
+    k_rgb_u8_to_patches<<<N, 256>>>(d_resized, nw, nh, left, top, nbx, P,
+                                    g.mean[0], g.mean[1], g.mean[2], g.stdv[0], g.stdv[1], g.stdv[2], patch_dst);
+    const cudaError_t pe = cudaGetLastError();
+    if (pe != cudaSuccess) { err = std::string("GPU preprocessing failed: ") + cudaGetErrorString(pe); return false; }
+    return true;
+}
+#endif
+
+// Shared forward pass once the [N][3*P*P] float32 patch matrix is already on the device (in d_arena[0] when full_batch, else d_ctx).
+// When `varlen != nullptr` (CUDA varlen batching), runs a packed multi-image micro-batch of `varlen->n_total` patches.
+bool encode_from_patch_matrix(VitGpuImpl& m, int pw, int ph, std::vector<float>& rows, int& nx, int& ny, std::string& err,
+                              bool prof, double pt[11], double& pmark, bool is_gpu_prep
+#if !defined(STRATA_VIT_HIP)
+                              , const VarlenBatchCtx* varlen = nullptr
+#endif
+                              ) {
+    const VitGeometry& g = m.g;
     const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
-    const int pw = img.w / P, ph = img.h / P, N = pw * ph, nbx = pw / 2;
+#if !defined(STRATA_VIT_HIP)
+    const int N = varlen ? varlen->n_total : (pw * ph);
+#else
+    const int N = pw * ph;
+#endif
+    const int nbx = pw / 2;
+    const int K0 = 3 * P * P;
     nx = pw / 2;
     ny = ph / 2;
-    if (cudaSetDevice(m.device) != cudaSuccess) { err = "cannot use the GPU"; return false; }
-    if (!m.size_buffers(N, err)) return false;
     auto sync_err = [&](const char* what) {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { err = std::string(what) + ": " + cudaGetErrorString(e); return false; }
         return true;
     };
-    // STRATA_VIT_PROF=1 (a diagnostic, stderr only, off by default): the time of each stage, the GPU synchronised after every stage
-    static const bool prof = std::getenv("STRATA_VIT_PROF") != nullptr;
-    double pt[11] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     auto pclock = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
-    double pmark = prof ? pclock() : 0.0;
     auto stage = [&](int i) {
         if (!prof) return;
         (void) cudaDeviceSynchronize();
@@ -1062,38 +1864,377 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
         pt[i] += now - pmark;
         pmark = now;
     };
-    const int K0 = 3 * P * P;
-    {   // the patch matrix [N][K0], channel-major per patch, tokens in 2x2-merge order, built on the host; it lives in the context buffer (free until the first attention)
-        std::vector<float> pm((size_t) N * K0);
-        const size_t plane = (size_t) img.w * img.h;
-        for (int t = 0; t < N; ++t) {
-            const int b = t / 4, r = t % 4, py = 2 * (b / nbx) + r / 2, px = 2 * (b % nbx) + r % 2;
-            float* a = &pm[(size_t) t * K0];
-            for (int c = 0; c < 3; ++c)
-                for (int ky = 0; ky < P; ++ky)
-                    std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
-        }
-        if (cudaMemcpy(m.d_ctx, pm.data(), pm.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
-    }
-    stage(0);
+
+#if !defined(STRATA_VIT_HIP)
+    float* const patch_in = m.full_batch ? (float*) m.d_arena : m.d_ctx;
+#else
+    float* const patch_in = m.d_ctx;
+#endif
     // patch embedding (float32 GEMM), then bias + position
     DevW pw_w;
     pw_w.p = m.patch_w; pw_w.kind = K_F32; pw_w.rows = D; pw_w.cols = K0;
-    if (!m.gemm(pw_w, m.d_ctx, N, m.d_x, CUDA_R_32F, err)) return false;
-    k_patch_post<<<N, 256>>>(m.d_x, m.patch_b, m.pos, g.pos_grid, pw, ph, nbx, D);
+    if (!m.gemm(pw_w, patch_in, N, m.d_x, CUDA_R_32F, err)) return false;
+#if !defined(STRATA_VIT_HIP)
+    if (varlen) k_patch_post_varlen<<<N, 256>>>(m.d_x, m.patch_b, m.pos, g.pos_grid, varlen->d_meta, varlen->B, D);
+    else
+#endif
+        k_patch_post<<<N, 256>>>(m.d_x, m.patch_b, m.pos, g.pos_grid, pw, ph, nbx, D);
     if (!sync_err("patch embedding")) return false;
     stage(1);
 
     const float theta_scale = powf(g.rope_theta, -2.0f / (float) (HD / 2));
     const float kq_scale = 1.0f / sqrtf((float) HD);
+    const int M = N / 4;
+
+#if !defined(STRATA_VIT_HIP)
+    if (m.full_batch) {
+        // Precompute 2D RoPE cos/sin once per image/micro-batch (zero powf/sincosf in the 27-layer loop).
+        if (varlen) k_build_rope_2d_varlen<<<N, 64>>>(m.d_rope_cos, m.d_rope_sin, N, varlen->d_meta, varlen->B, HD, theta_scale);
+        else k_build_rope_2d<<<N, 64>>>(m.d_rope_cos, m.d_rope_sin, N, nbx, HD, theta_scale);
+        if (!sync_err("precompute 2D RoPE")) return false;
+
+        uint8_t* const base = (uint8_t*) m.d_arena;
+        const size_t qkv16_one = VitGpuImpl::align256((size_t) N * D * 2);
+        const size_t off_after_qkv16 = std::max(3 * qkv16_one, VitGpuImpl::align256((size_t) N * D * 4));
+        const size_t off_ctx = std::max(off_after_qkv16, VitGpuImpl::align256((size_t) N * D * 2) + VitGpuImpl::align256((size_t) N * D * 4));
+        const size_t ctx_elems_cur = std::max({(size_t) N * D, (size_t) N * K0, (size_t) M * (size_t) g.out_dim});
+        const size_t off_s = off_ctx + VitGpuImpl::align256(ctx_elems_cur * 4);
+
+        uint16_t* const d_q16 = (uint16_t*) (base + 0);
+        uint16_t* const d_k16 = (uint16_t*) (base + qkv16_one);
+        uint16_t* const d_v16 = (uint16_t*) (base + 2 * qkv16_one);
+        float* const d_ctx = (float*) (base + off_ctx);
+        uint16_t* const d_S = (uint16_t*) (base + off_s);
+        float* const d_out = (float*) base;
+
+        auto pick_balanced = [](size_t total, size_t max_fit) -> int {
+            if (max_fit >= total) return (int) total;
+            const size_t cap = std::max<size_t>(1, max_fit);
+            const size_t nchunks = (total + cap - 1) / cap;
+            return (int) ((total + nchunks - 1) / nchunks);
+        };
+
+        // Pick largest balanced chunk sizes that fit inside m.arena_bytes (or honor STRATA_VIT_ROWS).
+        // When single-chunk QKV fits with d_a_qkv aliasing d_v16 (dead during QKV GEMM, >= align256(N*D*4)),
+        // we save N*D*2 bytes and run full N=8192 (1920x1080) as a single chunk!
+        const bool qkv_single_alias = !m.rows_env && (off_after_qkv16 + VitGpuImpl::align256((size_t) N * 3 * D * 4) <= m.arena_bytes);
+        int R_qkv = N;
+        uint16_t* d_a_qkv = nullptr;
+        float* d_y_qkv = nullptr;
+        if (qkv_single_alias) {
+            R_qkv = N;
+            d_a_qkv = (uint16_t*) (base + 2 * qkv16_one);     // aliases d_v16 (strictly >= align256(N*D*4) = end of d_y_down)
+            d_y_qkv = (float*) (base + off_after_qkv16);
+        } else {
+            const size_t qkv_avail = m.arena_bytes > off_after_qkv16 + 512 ? m.arena_bytes - off_after_qkv16 - 512 : 0;
+            size_t max_r_qkv = qkv_avail / ((size_t) D * 14);
+            if (m.rows_env) max_r_qkv = std::min<size_t>(max_r_qkv, (size_t) m.kRows);
+            R_qkv = pick_balanced((size_t) N, std::max<size_t>(1, max_r_qkv));
+            while (R_qkv > 1 && off_after_qkv16 + VitGpuImpl::align256((size_t) R_qkv * D * 2) + VitGpuImpl::align256((size_t) R_qkv * 3 * D * 4) > m.arena_bytes)
+                R_qkv = (R_qkv + 1) / 2;
+            d_a_qkv = (uint16_t*) (base + off_after_qkv16);
+            d_y_qkv = (float*) (base + off_after_qkv16 + VitGpuImpl::align256((size_t) R_qkv * D * 2));
+        }
+
+        int R_o = m.rows_env ? std::min(N, m.kRows) : N;
+
+        // Non-Lt FFN chunk size (also used as fallback if cuBLASLt fused GELU_BIAS is unavailable for a layer/shape).
+        const size_t ffn_avail = m.arena_bytes > 768 ? m.arena_bytes - 768 : 0;
+        size_t max_r_ffn = ffn_avail / ((size_t) D * 2 + (size_t) F * 6);
+        if (m.rows_env) max_r_ffn = std::min<size_t>(max_r_ffn, (size_t) m.kRows);
+        int R_ffn = pick_balanced((size_t) N, std::max<size_t>(1, max_r_ffn));
+        auto ffn_bytes = [&](int r) {
+            const size_t of16 = std::max(VitGpuImpl::align256((size_t) r * D * 4),
+                                         VitGpuImpl::align256((size_t) r * D * 2) + VitGpuImpl::align256((size_t) r * F * 4));
+            return of16 + VitGpuImpl::align256((size_t) r * F * 2);
+        };
+        while (R_ffn > 1 && ffn_bytes(R_ffn) > m.arena_bytes) R_ffn = (R_ffn + 1) / 2;
+
+        // Single-chunk cuBLASLt fused GELU_BIAS FFN layout: d_a_ffn / d_y_down at [0, 4ND), d_f16_lt at [4ND, 4ND + 2NF).
+        const size_t off_f16_lt = std::max(VitGpuImpl::align256((size_t) N * D * 4), VitGpuImpl::align256((size_t) N * D * 2));
+        const bool ffn_lt_fits_single = !m.rows_env && (off_f16_lt + VitGpuImpl::align256((size_t) N * F * 2) <= m.arena_bytes);
+        uint16_t* const d_f16_lt = (uint16_t*) (base + off_f16_lt);
+        auto layer_can_lt_up = [&](const DevLayer& L) -> bool {
+            return m.use_cublaslt && !m.round_out && L.up_b16 != nullptr &&
+                   L.up.kind != K_F32 && L.down.kind == L.up.kind && (L.up.kind == K_F16 || L.up.kind == K_HF);
+        };
+
+        const size_t off_mm = std::max(off_after_qkv16, VitGpuImpl::align256((size_t) M * (size_t) g.out_dim * 4));
+        const bool mm0_can_lt = m.use_cublaslt && !m.round_out && m.mm0_b16 != nullptr &&
+                                m.mm0.kind != K_F32 && m.mm2.kind == m.mm0.kind && (m.mm0.kind == K_F16 || m.mm0.kind == K_HF);
+        const bool mm0_lt_fits_single = mm0_can_lt && !m.rows_env &&
+                                        (off_mm + VitGpuImpl::align256((size_t) M * 4 * D * 2) + VitGpuImpl::align256((size_t) M * (size_t) g.merger_hidden * 2) <= m.arena_bytes);
+        const size_t mm_avail = m.arena_bytes > off_mm + 768 ? m.arena_bytes - off_mm - 768 : 0;
+        size_t max_rm = mm_avail / ((size_t) 4 * D * 2 + (size_t) g.merger_hidden * 6);
+        if (m.rows_env) max_rm = std::min<size_t>(max_rm, (size_t) std::max(1, m.kRows / 4));
+        int RM = pick_balanced((size_t) M, std::max<size_t>(1, max_rm));
+        auto mm_bytes = [&](int rm) {
+            return off_mm + VitGpuImpl::align256((size_t) rm * 4 * D * 2) +
+                   VitGpuImpl::align256((size_t) rm * (size_t) g.merger_hidden * 4) +
+                   VitGpuImpl::align256((size_t) rm * (size_t) g.merger_hidden * 2);
+        };
+        while (RM > 1 && mm_bytes(RM) > m.arena_bytes) RM = (RM + 1) / 2;
+        const bool mm_single_any = mm0_lt_fits_single || (RM == M);
+
+        uint16_t* const d_a_o = (uint16_t*) (base + 0);
+        float* const d_y_o = (float*) (base + VitGpuImpl::align256((size_t) R_o * D * 2));
+        uint16_t* const d_a_ffn = (uint16_t*) (base + 0);
+        float* const d_y_ffn = (float*) (base + VitGpuImpl::align256((size_t) R_ffn * D * 2));
+        float* const d_y_down = (float*) (base + 0);
+        const size_t off_f16 = std::max(VitGpuImpl::align256((size_t) R_ffn * D * 4),
+                                        VitGpuImpl::align256((size_t) R_ffn * D * 2) + VitGpuImpl::align256((size_t) R_ffn * F * 4));
+        uint16_t* const d_f16 = (uint16_t*) (base + off_f16);
+        uint16_t* const d_a_mm = (uint16_t*) (base + off_mm);
+        float* const d_y_mm = (float*) (base + off_mm + VitGpuImpl::align256((size_t) RM * 4 * D * 2));
+        uint16_t* const d_f16_mm = (uint16_t*) (base + off_mm + VitGpuImpl::align256((size_t) RM * 4 * D * 2) +
+                                                VitGpuImpl::align256((size_t) RM * (size_t) g.merger_hidden * 4));
+        uint16_t* const d_f16_mm_lt = (uint16_t*) (base + off_mm + VitGpuImpl::align256((size_t) M * 4 * D * 2));
+
+        bool ln1_ready = false;
+        bool post_ln_ready = false;
+        const int n_layers = (int) m.layers.size();
+        for (int il = 0; il < n_layers; ++il) {
+            const DevLayer& L = m.layers[(size_t) il];
+            const bool ffn_lt_single = ffn_lt_fits_single && layer_can_lt_up(L);
+            const bool ffn_single = ffn_lt_single || (R_ffn == N);
+
+            // Phase 1: LN1 + QKV + precomputed 2D RoPE
+            if (R_qkv == N) {
+                if (!ln1_ready) k_layernorm<<<N, 256>>>(m.d_x, L.ln1_w, L.ln1_b, g.eps, D, d_a_qkv, (int) L.qkv.kind);
+                if (!m.gemm(L.qkv, d_a_qkv, N, d_y_qkv, VitGpuImpl::dtype(L.qkv.kind), err)) return false;
+                k_qkv_rope_precomp<<<N, 256>>>(d_y_qkv, L.qkv_b, m.d_rope_cos, m.d_rope_sin, 0, H, HD, kq_scale, d_q16, d_k16, d_v16);
+            } else {
+                if (!m.dequant_q8(L.qkv, err)) return false;   // hoist Q8_0 dequant outside chunk loop
+                for (int r0 = 0; r0 < N; r0 += R_qkv) {
+                    const int rc = std::min(R_qkv, N - r0);
+                    k_layernorm<<<rc, 256>>>(m.d_x + (size_t) r0 * D, L.ln1_w, L.ln1_b, g.eps, D, d_a_qkv, (int) L.qkv.kind);
+                    if (!m.gemm(L.qkv, d_a_qkv, rc, d_y_qkv, VitGpuImpl::dtype(L.qkv.kind), err, true)) return false;
+                    k_qkv_rope_precomp<<<rc, 256>>>(d_y_qkv, L.qkv_b, m.d_rope_cos, m.d_rope_sin, r0, H, HD, kq_scale, d_q16, d_k16, d_v16);
+                }
+            }
+            ln1_ready = false;
+            stage(2);
+
+            // Phase 2: Attention (CUDA Tensor Core FlashAttention — varlen or single-image — or cuBLAS fallback)
+            if (varlen) {
+                launch_attn_fa_cuda_varlen(d_q16, d_k16, d_v16, d_ctx, varlen->d_descs, varlen->total_blocks, H, HD, D, D, D, D, 1.0f, m.fa_f16acc);
+                if (!sync_err("CUDA varlen FlashAttention")) return false;
+            } else if (m.cuda_fa) {
+                const long long qf_raw = std::max<long long>(fa_cuda_detail::kFaBr, m.cuda_fa_units / ((long long) N * H));
+                const int qf = (int) std::min<long long>((qf_raw / fa_cuda_detail::kFaBr) * fa_cuda_detail::kFaBr,
+                                                         ((long long) N + fa_cuda_detail::kFaBr - 1) / fa_cuda_detail::kFaBr * fa_cuda_detail::kFaBr);
+                for (int q0 = 0; q0 < N; q0 += qf) {
+                    const int qc = std::min(qf, N - q0);
+                    launch_attn_fa_cuda(d_q16, d_k16, d_v16, d_ctx, N, q0, qc, H, HD, D, D, D, D, 1.0f, m.fa_f16acc);
+                }
+                if (!sync_err("CUDA FlashAttention")) return false;
+            } else {
+                const int Np = (int) m.padded((size_t) N);
+                int QC = (int) std::max<size_t>(1, std::min<size_t>((size_t) N, m.sp_elems / ((size_t) H * Np)));
+                const int qa = m.align_for((size_t) N);
+                if (qa > 1 && QC < N && QC >= qa) QC -= QC % qa;
+                for (int q0 = 0; q0 < N; q0 += QC) {
+                    const int qc = std::min(QC, N - q0);
+                    if (!m.bgemm(true, false, N, qc, HD, d_k16, CUDA_R_16F, D, HD, d_q16 + (size_t) q0 * D, CUDA_R_16F, D, HD, d_S, CUDA_R_16F, Np,
+                                 (long long) qc * Np, H, err))
+                        return false;
+                    stage(8);
+                    if (N <= kSoftmaxThreads * kSoftmaxPer) softmax_rows(d_S, N, Np, H * qc);
+                    else k_softmax_rows_long<<<H * qc, kSoftmaxThreads>>>(d_S, N, Np);
+                    stage(9);
+                    if (!m.bgemm(false, false, HD, qc, N, d_v16, CUDA_R_16F, D, HD, d_S, CUDA_R_16F, Np, (long long) qc * Np, d_ctx + (size_t) q0 * D,
+                                 CUDA_R_32F, D, HD, H, err))
+                        return false;
+                }
+            }
+            stage(3);
+
+            // Phase 3: O-projection (fused residual + LN2 -> d_a_ffn when single-chunk FFN)
+            bool ln2_ready = false;
+            if (R_o == N) {
+                k_cast<<<VitGpuImpl::blocks_for((size_t) N * D), 256>>>(d_ctx, (size_t) N * D, d_a_o, (int) L.o.kind);
+                if (!m.gemm(L.o, d_a_o, N, d_y_o, VitGpuImpl::dtype(L.o.kind), err)) return false;
+                if (ffn_single) {
+                    k_add_bias_res_ln_cast<<<N, 256>>>(m.d_x, d_y_o, L.o_b, L.ln2_w, L.ln2_b, g.eps, D, d_a_ffn, (int) L.up.kind);
+                    ln2_ready = true;
+                } else {
+                    k_add_bias_res<<<N, 256>>>(m.d_x, d_y_o, L.o_b, D);
+                }
+            } else {
+                if (!m.dequant_q8(L.o, err)) return false;
+                for (int r0 = 0; r0 < N; r0 += R_o) {
+                    const int rc = std::min(R_o, N - r0);
+                    k_cast<<<VitGpuImpl::blocks_for((size_t) rc * D), 256>>>(d_ctx + (size_t) r0 * D, (size_t) rc * D, d_a_o, (int) L.o.kind);
+                    if (!m.gemm(L.o, d_a_o, rc, d_y_o, VitGpuImpl::dtype(L.o.kind), err, true)) return false;
+                    k_add_bias_res<<<rc, 256>>>(m.d_x + (size_t) r0 * D, d_y_o, L.o_b, D);
+                }
+            }
+            stage(4);
+
+            // Phase 4: FFN (cuBLASLt fused GELU_BIAS F16 out when active; fused residual + next LN1 / post LN when single-chunk)
+            bool ffn_done = false;
+            if (ffn_lt_single) {
+                if (!ln2_ready) k_layernorm<<<N, 256>>>(m.d_x, L.ln2_w, L.ln2_b, g.eps, D, d_a_ffn, (int) L.up.kind);
+                const int lt_rc = m.lt_gemm_gelu_bias(L.up, d_a_ffn, N, L.up_b16, d_f16_lt, err);
+                if (lt_rc < 0) return false;
+                if (lt_rc > 0) {
+                    if (!m.gemm(L.down, d_f16_lt, N, d_y_down, VitGpuImpl::dtype(L.down.kind), err)) return false;
+                    if (il + 1 < n_layers && R_qkv == N) {
+                        const DevLayer& Ln = m.layers[(size_t) (il + 1)];
+                        k_add_bias_res_ln_cast<<<N, 256>>>(m.d_x, d_y_down, L.down_b, Ln.ln1_w, Ln.ln1_b, g.eps, D, d_a_qkv, (int) Ln.qkv.kind);
+                        ln1_ready = true;
+                    } else if (il + 1 == n_layers && mm_single_any) {
+                        k_add_bias_res_ln_cast<<<N, 256>>>(m.d_x, d_y_down, L.down_b, m.post_w, m.post_b, g.eps, D, d_a_mm, (int) m.mm0.kind);
+                        post_ln_ready = true;
+                    } else {
+                        k_add_bias_res<<<N, 256>>>(m.d_x, d_y_down, L.down_b, D);
+                    }
+                    ffn_done = true;
+                }
+            }
+            if (!ffn_done) {
+                if (R_ffn == N) {
+                    if (!ln2_ready) k_layernorm<<<N, 256>>>(m.d_x, L.ln2_w, L.ln2_b, g.eps, D, d_a_ffn, (int) L.up.kind);
+                    if (!m.gemm(L.up, d_a_ffn, N, d_y_ffn, VitGpuImpl::dtype(L.up.kind), err)) return false;
+                    k_bias_gelu_cast<<<N, 256>>>(d_y_ffn, L.up_b, F, d_f16, (int) L.down.kind);
+                    if (!m.gemm(L.down, d_f16, N, d_y_down, VitGpuImpl::dtype(L.down.kind), err)) return false;
+                    if (il + 1 < n_layers && R_qkv == N) {
+                        const DevLayer& Ln = m.layers[(size_t) (il + 1)];
+                        k_add_bias_res_ln_cast<<<N, 256>>>(m.d_x, d_y_down, L.down_b, Ln.ln1_w, Ln.ln1_b, g.eps, D, d_a_qkv, (int) Ln.qkv.kind);
+                        ln1_ready = true;
+                    } else if (il + 1 == n_layers && mm_single_any) {
+                        k_add_bias_res_ln_cast<<<N, 256>>>(m.d_x, d_y_down, L.down_b, m.post_w, m.post_b, g.eps, D, d_a_mm, (int) m.mm0.kind);
+                        post_ln_ready = true;
+                    } else {
+                        k_add_bias_res<<<N, 256>>>(m.d_x, d_y_down, L.down_b, D);
+                    }
+                } else {
+                    const bool can_lt_chunk = layer_can_lt_up(L);
+                    for (int r0 = 0; r0 < N; r0 += R_ffn) {
+                        const int rc = std::min(R_ffn, N - r0);
+                        k_layernorm<<<rc, 256>>>(m.d_x + (size_t) r0 * D, L.ln2_w, L.ln2_b, g.eps, D, d_a_ffn, (int) L.up.kind);
+                        int lt_rc = can_lt_chunk ? m.lt_gemm_gelu_bias(L.up, d_a_ffn, rc, L.up_b16, d_f16, err) : 0;
+                        if (lt_rc < 0) return false;
+                        if (lt_rc == 0) {
+                            if (!m.gemm(L.up, d_a_ffn, rc, d_y_ffn, VitGpuImpl::dtype(L.up.kind), err)) return false;
+                            k_bias_gelu_cast<<<rc, 256>>>(d_y_ffn, L.up_b, F, d_f16, (int) L.down.kind);
+                        }
+                        if (!m.gemm(L.down, d_f16, rc, d_y_down, VitGpuImpl::dtype(L.down.kind), err)) return false;
+                        k_add_bias_res<<<rc, 256>>>(m.d_x + (size_t) r0 * D, d_y_down, L.down_b, D);
+                    }
+                }
+            }
+            stage(5);
+        }
+        if (!sync_err("the layers")) return false;
+
+        // Phase 5: Merger / projector
+        bool mm_done = false;
+        if (mm0_lt_fits_single) {
+            if (!post_ln_ready) k_layernorm<<<N, 256>>>(m.d_x, m.post_w, m.post_b, g.eps, D, d_a_mm, (int) m.mm0.kind);
+            const int lt_rc = m.lt_gemm_gelu_bias(m.mm0, d_a_mm, M, m.mm0_b16, d_f16_mm_lt, err);
+            if (lt_rc < 0) return false;
+            if (lt_rc > 0) {
+                if (!m.gemm(m.mm2, d_f16_mm_lt, M, d_out, VitGpuImpl::dtype(m.mm2.kind), err)) return false;
+                k_add_bias<<<M, 256>>>(d_out, m.mm2_b, g.out_dim);
+                mm_done = true;
+            }
+        }
+        if (!mm_done) {
+            if (RM == M) {
+                if (!post_ln_ready) k_layernorm<<<N, 256>>>(m.d_x, m.post_w, m.post_b, g.eps, D, d_a_mm, (int) m.mm0.kind);
+                if (!m.gemm(m.mm0, d_a_mm, M, d_y_mm, VitGpuImpl::dtype(m.mm0.kind), err)) return false;
+                k_bias_gelu_cast<<<M, 256>>>(d_y_mm, m.mm0_b, g.merger_hidden, d_f16_mm, (int) m.mm2.kind);
+                if (!m.gemm(m.mm2, d_f16_mm, M, d_out, VitGpuImpl::dtype(m.mm2.kind), err)) return false;
+                k_add_bias<<<M, 256>>>(d_out, m.mm2_b, g.out_dim);
+            } else {
+                for (int r0 = 0; r0 < M; r0 += RM) {
+                    const int rc = std::min(RM, M - r0);
+                    k_layernorm<<<rc * 4, 256>>>(m.d_x + (size_t) r0 * 4 * D, m.post_w, m.post_b, g.eps, D, d_a_mm, (int) m.mm0.kind);
+                    int lt_rc = mm0_can_lt ? m.lt_gemm_gelu_bias(m.mm0, d_a_mm, rc, m.mm0_b16, d_f16_mm, err) : 0;
+                    if (lt_rc < 0) return false;
+                    if (lt_rc == 0) {
+                        if (!m.gemm(m.mm0, d_a_mm, rc, d_y_mm, VitGpuImpl::dtype(m.mm0.kind), err)) return false;
+                        k_bias_gelu_cast<<<rc, 256>>>(d_y_mm, m.mm0_b, g.merger_hidden, d_f16_mm, (int) m.mm2.kind);
+                    }
+                    if (!m.gemm(m.mm2, d_f16_mm, rc, d_out + (size_t) r0 * g.out_dim, VitGpuImpl::dtype(m.mm2.kind), err)) return false;
+                    k_add_bias<<<rc, 256>>>(d_out + (size_t) r0 * g.out_dim, m.mm2_b, g.out_dim);
+                }
+            }
+        }
+        if (!sync_err("the projector")) return false;
+        stage(6);
+
+        const size_t out_elems = (size_t) M * (size_t) g.out_dim;
+        if (varlen) {
+            const float* host_flat = nullptr;
+            std::vector<float> flat_fallback;
+            if (m.ensure_pin_f32(out_elems)) {
+                if (cudaMemcpy(m.h_pin_f32, d_out, out_elems * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                host_flat = m.h_pin_f32;
+            } else {
+                flat_fallback.resize(out_elems);
+                if (cudaMemcpy(flat_fallback.data(), d_out, out_elems * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                host_flat = flat_fallback.data();
+            }
+            for (int bi = 0; bi < varlen->B; ++bi) {
+                const BatchImgMeta& im = varlen->h_meta[bi];
+                const size_t tok_off = (size_t) (im.patch_off / 4);
+                const size_t tok_cnt = (size_t) ((im.pw * im.ph) / 4);
+                BatchOutItem& o = (*varlen->outs)[varlen->b0 + (size_t) bi];
+                o.nx = im.pw / 2;
+                o.ny = im.ph / 2;
+                o.rows.resize(tok_cnt * (size_t) g.out_dim);
+                std::memcpy(o.rows.data(), host_flat + tok_off * (size_t) g.out_dim, tok_cnt * (size_t) g.out_dim * 4);
+            }
+        } else {
+            rows.resize(out_elems);
+            if (m.ensure_pin_f32(out_elems)) {
+                if (cudaMemcpy(m.h_pin_f32, d_out, out_elems * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                std::memcpy(rows.data(), m.h_pin_f32, out_elems * 4);
+            } else {
+                if (cudaMemcpy(rows.data(), d_out, out_elems * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            }
+        }
+        stage(7);
+        if (prof) {
+            if (varlen)
+                std::fprintf(stderr, "vit-prof batch B=%d N=%d: gpu-prep %.2f, patch-embed %.2f, ln+qkv %.2f, attention %.2f (%s), o-proj %.2f, ffn %.2f, merger %.2f, copy-out %.2f ms\n",
+                             varlen->B, N, pt[0], pt[1], pt[2], pt[3],
+                             m.fa_f16acc ? "cuda-fa-f16acc" : "cuda-fa", pt[4], pt[5], pt[6], pt[7]);
+            else if (m.cuda_fa)
+                std::fprintf(stderr, "vit-prof N=%d: %s %.2f, patch-embed %.2f, ln+qkv %.2f, attention %.2f (%s), o-proj %.2f, ffn %.2f, merger %.2f, copy-out %.2f ms\n",
+                             N, is_gpu_prep ? "gpu-prep" : "patch-matrix", pt[0], pt[1], pt[2], pt[3],
+                             m.fa_f16acc ? "cuda-fa-f16acc" : "cuda-fa", pt[4], pt[5], pt[6], pt[7]);
+            else
+                std::fprintf(stderr, "vit-prof N=%d: %s %.2f, patch-embed %.2f, ln+qkv %.2f, attention %.2f (S product %.2f, softmax %.2f), o-proj %.2f, ffn %.2f, merger %.2f, copy-out %.2f ms\n",
+                             N, is_gpu_prep ? "gpu-prep" : "patch-matrix", pt[0], pt[1], pt[2], pt[3] + pt[8] + pt[9], pt[8], pt[9], pt[4], pt[5], pt[6], pt[7]);
+        }
+        return true;
+    }
+#endif
+
+    // Default / baseline path (100% byte-identical when opt-in flags are off; also supports standalone STRATA_VIT_CUDA_FA=1).
     const int R = m.kRows;
     uint16_t* const a16 = m.d_a;
     for (const DevLayer& L : m.layers) {
         for (int r0 = 0; r0 < N; r0 += R) {      // the fused projection in chunks of rows (norm, product); q and k get their rotary, all three go to F16
-            const int rows = std::min(R, N - r0);
-            k_layernorm<<<rows, 256>>>(m.d_x + (size_t) r0 * D, L.ln1_w, L.ln1_b, g.eps, D, a16, (int) L.qkv.kind);
-            if (!m.gemm(L.qkv, a16, rows, m.d_y, VitGpuImpl::dtype(L.qkv.kind), err)) return false;
-            k_qkv_rope<<<rows, 256>>>(m.d_y, L.qkv_b, r0, nbx, H, HD, theta_scale, kq_scale, m.d_q16, m.d_k16, m.d_v16);
+            const int rows_c = std::min(R, N - r0);
+            k_layernorm<<<rows_c, 256>>>(m.d_x + (size_t) r0 * D, L.ln1_w, L.ln1_b, g.eps, D, a16, (int) L.qkv.kind);
+            if (!m.gemm(L.qkv, a16, rows_c, m.d_y, VitGpuImpl::dtype(L.qkv.kind), err)) return false;
+            k_qkv_rope<<<rows_c, 256>>>(m.d_y, L.qkv_b, r0, nbx, H, HD, theta_scale, kq_scale, m.d_q16, m.d_k16, m.d_v16);
         }
         stage(2);
         // per chunk of queries: S = K Q^T (one batched product over the heads), softmax, O = V P (a head's matrix is a column slice of the [N][D] arrays:
@@ -1102,6 +2243,18 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
         int QC = (int) std::max<size_t>(1, std::min<size_t>((size_t) N, m.sp_elems / ((size_t) H * Np)));
         const int qa = m.align_for((size_t) N);
         if (qa > 1 && QC < N && QC >= qa) QC -= QC % qa;
+#if !defined(STRATA_VIT_HIP)
+        if (m.cuda_fa) {
+            const long long qf_raw = std::max<long long>(fa_cuda_detail::kFaBr, m.cuda_fa_units / ((long long) N * H));
+            const int qf = (int) std::min<long long>((qf_raw / fa_cuda_detail::kFaBr) * fa_cuda_detail::kFaBr,
+                                                     ((long long) N + fa_cuda_detail::kFaBr - 1) / fa_cuda_detail::kFaBr * fa_cuda_detail::kFaBr);
+            for (int q0 = 0; q0 < N; q0 += qf) {
+                const int qc = std::min(qf, N - q0);
+                launch_attn_fa_cuda(m.d_q16, m.d_k16, m.d_v16, m.d_ctx, N, q0, qc, H, HD, D, D, D, D, 1.0f, m.fa_f16acc);
+            }
+            if (!sync_err("CUDA FlashAttention")) return false;
+        } else
+#endif
 #if defined(STRATA_VIT_HIP)
         if (m.fa) {      // the fused attention, in launches of at most fa_units query x key x head triples (multiples of 64 queries)
             long long qf = std::max<long long>(kFaQ, m.fa_units / ((long long) N * H));
@@ -1142,41 +2295,65 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
         }
         stage(3);
         for (int r0 = 0; r0 < N; r0 += R) {      // the output projection in chunks: the context rows to the 16-bit input, the product, added to the residual
-            const int rows = std::min(R, N - r0);
-            k_cast<<<VitGpuImpl::blocks_for((size_t) rows * D), 256>>>(m.d_ctx + (size_t) r0 * D, (size_t) rows * D, a16, (int) L.o.kind);
-            if (!m.gemm(L.o, a16, rows, m.d_y, VitGpuImpl::dtype(L.o.kind), err)) return false;
-            k_add_bias_res<<<rows, 256>>>(m.d_x + (size_t) r0 * D, m.d_y, L.o_b, D);
+            const int rows_c = std::min(R, N - r0);
+            k_cast<<<VitGpuImpl::blocks_for((size_t) rows_c * D), 256>>>(m.d_ctx + (size_t) r0 * D, (size_t) rows_c * D, a16, (int) L.o.kind);
+            if (!m.gemm(L.o, a16, rows_c, m.d_y, VitGpuImpl::dtype(L.o.kind), err)) return false;
+            k_add_bias_res<<<rows_c, 256>>>(m.d_x + (size_t) r0 * D, m.d_y, L.o_b, D);
         }
         stage(4);
         for (int r0 = 0; r0 < N; r0 += R) {      // the feed-forward block in chunks: norm, up, GELU, down, added to the residual
-            const int rows = std::min(R, N - r0);
-            k_layernorm<<<rows, 256>>>(m.d_x + (size_t) r0 * D, L.ln2_w, L.ln2_b, g.eps, D, a16, (int) L.up.kind);
-            if (!m.gemm(L.up, a16, rows, m.d_y, VitGpuImpl::dtype(L.up.kind), err)) return false;
-            k_bias_gelu_cast<<<rows, 256>>>(m.d_y, L.up_b, F, m.d_f16, (int) L.down.kind);
-            if (!m.gemm(L.down, m.d_f16, rows, m.d_y, VitGpuImpl::dtype(L.down.kind), err)) return false;
-            k_add_bias_res<<<rows, 256>>>(m.d_x + (size_t) r0 * D, m.d_y, L.down_b, D);
+            const int rows_c = std::min(R, N - r0);
+            k_layernorm<<<rows_c, 256>>>(m.d_x + (size_t) r0 * D, L.ln2_w, L.ln2_b, g.eps, D, a16, (int) L.up.kind);
+            int lt_rc = 0;
+#if !defined(STRATA_VIT_HIP)
+            if (m.use_cublaslt && !m.round_out && L.up_b16 && L.up.kind != K_F32 && L.down.kind == L.up.kind && (L.up.kind == K_F16 || L.up.kind == K_HF))
+                lt_rc = m.lt_gemm_gelu_bias(L.up, a16, rows_c, L.up_b16, m.d_f16, err);
+            if (lt_rc < 0) return false;
+#endif
+            if (lt_rc == 0) {
+                if (!m.gemm(L.up, a16, rows_c, m.d_y, VitGpuImpl::dtype(L.up.kind), err)) return false;
+                k_bias_gelu_cast<<<rows_c, 256>>>(m.d_y, L.up_b, F, m.d_f16, (int) L.down.kind);
+            }
+            if (!m.gemm(L.down, m.d_f16, rows_c, m.d_y, VitGpuImpl::dtype(L.down.kind), err)) return false;
+            k_add_bias_res<<<rows_c, 256>>>(m.d_x + (size_t) r0 * D, m.d_y, L.down_b, D);
         }
         stage(5);
     }
     if (!sync_err("the layers")) return false;
     // post norm (into the merger's input kind), then the merger on 4-patch rows, in chunks
-    const int M = N / 4, RM = std::max(1, R / 4);      // a chunk of RM merged rows is 4 * RM tokens: R rows of the 16-bit input
+    const int RM = std::max(1, R / 4);      // a chunk of RM merged rows is 4 * RM tokens: R rows of the 16-bit input
     for (int r0 = 0; r0 < M; r0 += RM) {
-        const int rows = std::min(RM, M - r0);
-        k_layernorm<<<rows * 4, 256>>>(m.d_x + (size_t) r0 * 4 * D, m.post_w, m.post_b, g.eps, D, a16, (int) m.mm0.kind);
-        if (!m.gemm(m.mm0, a16, rows, m.d_y, VitGpuImpl::dtype(m.mm0.kind), err)) return false;
-        k_bias_gelu_cast<<<rows, 256>>>(m.d_y, m.mm0_b, g.merger_hidden, m.d_f16, (int) m.mm2.kind);
-        if (!m.gemm(m.mm2, m.d_f16, rows, m.d_out + (size_t) r0 * g.out_dim, VitGpuImpl::dtype(m.mm2.kind), err)) return false;
-        k_add_bias<<<rows, 256>>>(m.d_out + (size_t) r0 * g.out_dim, m.mm2_b, g.out_dim);
+        const int rows_c = std::min(RM, M - r0);
+        k_layernorm<<<rows_c * 4, 256>>>(m.d_x + (size_t) r0 * 4 * D, m.post_w, m.post_b, g.eps, D, a16, (int) m.mm0.kind);
+        int lt_rc = 0;
+#if !defined(STRATA_VIT_HIP)
+        if (m.use_cublaslt && !m.round_out && m.mm0_b16 && m.mm0.kind != K_F32 && m.mm2.kind == m.mm0.kind && (m.mm0.kind == K_F16 || m.mm0.kind == K_HF))
+            lt_rc = m.lt_gemm_gelu_bias(m.mm0, a16, rows_c, m.mm0_b16, m.d_f16, err);
+        if (lt_rc < 0) return false;
+#endif
+        if (lt_rc == 0) {
+            if (!m.gemm(m.mm0, a16, rows_c, m.d_y, VitGpuImpl::dtype(m.mm0.kind), err)) return false;
+            k_bias_gelu_cast<<<rows_c, 256>>>(m.d_y, m.mm0_b, g.merger_hidden, m.d_f16, (int) m.mm2.kind);
+        }
+        if (!m.gemm(m.mm2, m.d_f16, rows_c, m.d_out + (size_t) r0 * g.out_dim, VitGpuImpl::dtype(m.mm2.kind), err)) return false;
+        k_add_bias<<<rows_c, 256>>>(m.d_out + (size_t) r0 * g.out_dim, m.mm2_b, g.out_dim);
     }
     if (!sync_err("the projector")) return false;
     stage(6);
     rows.resize((size_t) M * g.out_dim);
     if (cudaMemcpy(rows.data(), m.d_out, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     stage(7);
-    if (prof)
-        std::fprintf(stderr, "vit-prof N=%d: patch-matrix %.2f, patch-embed %.2f, ln+qkv %.2f, attention %.2f (S product %.2f, softmax %.2f), o-proj %.2f, ffn %.2f, merger %.2f, copy-out %.2f ms\n", N, pt[0], pt[1], pt[2],
-                     pt[3] + pt[8] + pt[9], pt[8], pt[9], pt[4], pt[5], pt[6], pt[7]);
+    if (prof) {
+#if !defined(STRATA_VIT_HIP)
+        if (m.cuda_fa)
+            std::fprintf(stderr, "vit-prof N=%d: %s %.2f, patch-embed %.2f, ln+qkv %.2f, attention %.2f (%s), o-proj %.2f, ffn %.2f, merger %.2f, copy-out %.2f ms\n",
+                         N, is_gpu_prep ? "gpu-prep" : "patch-matrix", pt[0], pt[1], pt[2], pt[3],
+                         m.fa_f16acc ? "cuda-fa-f16acc" : "cuda-fa", pt[4], pt[5], pt[6], pt[7]);
+        else
+#endif
+            std::fprintf(stderr, "vit-prof N=%d: %s %.2f, patch-embed %.2f, ln+qkv %.2f, attention %.2f (S product %.2f, softmax %.2f), o-proj %.2f, ffn %.2f, merger %.2f, copy-out %.2f ms\n",
+                         N, is_gpu_prep ? "gpu-prep" : "patch-matrix", pt[0], pt[1], pt[2], pt[3] + pt[8] + pt[9], pt[8], pt[9], pt[4], pt[5], pt[6], pt[7]);
+    }
 #if defined(STRATA_VIT_HIP)
     if (prof && m.fa) {
         std::fprintf(stderr, "vit-prof fa: longest fused-attention launch %.2f ms (STRATA_VIT_FA_UNITS %lld)\n", m.fa_longest_ms, m.fa_units);
@@ -1184,6 +2361,234 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
     }
 #endif
     return true;
+}
+
+}  // namespace
+
+bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    VitGpuImpl& m = *impl_;
+    const VitGeometry& g = m.g;
+    if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
+    if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
+    if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
+    const int P = g.patch, pw = img.w / P, ph = img.h / P, N = pw * ph, nbx = pw / 2;
+    if (cudaSetDevice(m.device) != cudaSuccess) { err = "cannot use the GPU"; return false; }
+    if (!m.size_buffers(N, err)) return false;
+    // STRATA_VIT_PROF=1 (a diagnostic, stderr only, off by default): the time of each stage, the GPU synchronised after every stage
+    static const bool prof = std::getenv("STRATA_VIT_PROF") != nullptr;
+    double pt[11] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    auto pclock = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double pmark = prof ? pclock() : 0.0;
+    const int K0 = 3 * P * P;
+    const size_t pm_elems = (size_t) N * (size_t) K0;
+    const size_t plane = (size_t) img.w * (size_t) img.h;
+    auto build_pm = [&](float* pm) {
+        for (int t = 0; t < N; ++t) {
+            const int b = t / 4, r = t % 4, py = 2 * (b / nbx) + r / 2, px = 2 * (b % nbx) + r % 2;
+            float* a = pm + (size_t) t * K0;
+            for (int c = 0; c < 3; ++c)
+                for (int ky = 0; ky < P; ++ky)
+                    std::memcpy(a + (size_t) c * P * P + (size_t) ky * P,
+                                &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
+        }
+    };
+#if !defined(STRATA_VIT_HIP)
+    float* const patch_dst = m.full_batch ? (float*) m.d_arena : m.d_ctx;
+    if (m.full_batch && m.ensure_pin_f32(pm_elems)) {
+        build_pm(m.h_pin_f32);
+        if (cudaMemcpy(patch_dst, m.h_pin_f32, pm_elems * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+    } else
+#else
+    float* const patch_dst = m.d_ctx;
+#endif
+    {
+        std::vector<float> pm(pm_elems);
+        build_pm(pm.data());
+        if (cudaMemcpy(patch_dst, pm.data(), pm_elems * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+    }
+    if (prof) {
+        (void) cudaDeviceSynchronize();
+        const double now = pclock();
+        pt[0] += now - pmark;
+        pmark = now;
+    }
+    return encode_from_patch_matrix(m, pw, ph, rows, nx, ny, err, prof, pt, pmark, false);
+}
+
+bool VitGpu::encode_u8(const ImageU8& src, int min_tokens, int max_tokens, VitResizeMode mode,
+                       std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    VitGpuImpl& m = *impl_;
+    const VitGeometry& g = m.g;
+    if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
+    if (src.w <= 0 || src.h <= 0 || src.rgb.size() != (size_t) src.w * src.h * 3) { err = "the picture is empty"; return false; }
+    if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
+    const Size2 t = prepared_size(src.w, src.h, g, min_tokens, max_tokens);
+    if (t.w <= 0 || t.h <= 0 || t.w % g.align() != 0 || t.h % g.align() != 0) { err = "the picture has no usable size"; return false; }
+#if !defined(STRATA_VIT_HIP)
+    if (m.gpu_prep) {
+        const int P = g.patch, pw = t.w / P, ph = t.h / P, N = pw * ph;
+        if (cudaSetDevice(m.device) != cudaSuccess) { err = "cannot use the GPU"; return false; }
+        if (!m.size_buffers(N, err)) return false;
+
+        static const bool prof = std::getenv("STRATA_VIT_PROF") != nullptr;
+        double pt[11] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        auto pclock = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+        double pmark = prof ? pclock() : 0.0;
+
+        const int K0 = 3 * P * P;
+        const size_t patch_bytes = VitGpuImpl::align256((size_t) N * K0 * 4);
+        float* const patch_dst = m.full_batch ? (float*) m.d_arena : m.d_ctx;
+        if (!gpu_prep_one_u8(m, src, t, mode, patch_bytes, patch_dst, err)) return false;
+        if (prof) {
+            (void) cudaDeviceSynchronize();
+            const double now = pclock();
+            pt[0] += now - pmark;
+            pmark = now;
+        }
+        return encode_from_patch_matrix(m, pw, ph, rows, nx, ny, err, prof, pt, pmark, true);
+    }
+#endif
+    // Fallback when gpu_prep is disabled (or on HIP): CPU resize + normalize -> encode().
+    ImageU8 r;
+    if (mode == VitResizeMode::Stretch) resize_bicubic(src, r, t.w, t.h);
+    else resize_pad_ceil(src, r, t);
+    PreparedImage prep;
+    prep.w = t.w;
+    prep.h = t.h;
+    const size_t n = (size_t) t.w * t.h;
+    prep.chw.resize(3 * n);
+    for (size_t i = 0; i < n; ++i)
+        for (int c = 0; c < 3; ++c) prep.chw[c * n + i] = ((float) r.rgb[i * 3 + c] / 255.0f - g.mean[c]) / g.stdv[c];
+    return encode(prep, rows, nx, ny, err);
+}
+
+bool VitGpu::encode_u8_batch(const std::vector<BatchU8Item>& items, std::vector<BatchOutItem>& outs, std::string& err) {
+    outs.clear();
+    outs.resize(items.size());
+    if (items.empty()) return true;
+    VitGpuImpl& m = *impl_;
+    const VitGeometry& g = m.g;
+    if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
+    if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (!items[i].src || items[i].src->w <= 0 || items[i].src->h <= 0 ||
+            items[i].src->rgb.size() != (size_t) items[i].src->w * items[i].src->h * 3) {
+            err = "batch item " + std::to_string(i) + " is empty";
+            return false;
+        }
+    }
+    if (!batch_enabled() || items.size() == 1) {
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (!encode_u8(*items[i].src, items[i].min_tokens, items[i].max_tokens, items[i].mode,
+                           outs[i].rows, outs[i].nx, outs[i].ny, err))
+                return false;
+        }
+        return true;
+    }
+#if !defined(STRATA_VIT_HIP)
+    const int P = g.patch, K0 = 3 * P * P;
+    std::vector<Size2> item_sz(items.size());
+    std::vector<int> item_N(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        const Size2 t = prepared_size(items[i].src->w, items[i].src->h, g, items[i].min_tokens, items[i].max_tokens);
+        if (t.w <= 0 || t.h <= 0 || t.w % g.align() != 0 || t.h % g.align() != 0) {
+            err = "batch item " + std::to_string(i) + " has no usable size";
+            return false;
+        }
+        item_sz[i] = t;
+        item_N[i] = (t.w / P) * (t.h / P);
+    }
+
+    const int batch_cap = m.batch_max_patches_env ? m.batch_max_patches : std::max(m.cap_patches, 8192);
+    const int br = fa_cuda_br(m.fa_f16acc);
+    static const bool prof = std::getenv("STRATA_VIT_PROF") != nullptr;
+    auto pclock = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+
+    size_t b0 = 0;
+    while (b0 < items.size()) {
+        size_t b1 = b0 + 1;
+        int n_total = item_N[b0];
+        while (b1 < items.size() && n_total + item_N[b1] <= batch_cap) {
+            n_total += item_N[b1];
+            ++b1;
+        }
+        const int B = (int) (b1 - b0);
+        if (B == 1) {
+            if (!encode_u8(*items[b0].src, items[b0].min_tokens, items[b0].max_tokens, items[b0].mode,
+                           outs[b0].rows, outs[b0].nx, outs[b0].ny, err))
+                return false;
+            b0 = b1;
+            continue;
+        }
+
+        if (cudaSetDevice(m.device) != cudaSuccess) { err = "cannot use the GPU"; return false; }
+        if (!m.size_buffers(n_total, err)) return false;
+
+        double pt[11] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        double pmark = prof ? pclock() : 0.0;
+
+        // Build host BatchImgMeta[B] and FaBlockDesc[total_blocks] and upload in one H2D copy.
+        std::vector<BatchImgMeta> meta((size_t) B);
+        std::vector<FaBlockDesc> descs;
+        descs.reserve((size_t) (n_total / br + B));
+        int patch_off = 0;
+        for (int bi = 0; bi < B; ++bi) {
+            const Size2 t = item_sz[b0 + (size_t) bi];
+            const int pw = t.w / P, ph = t.h / P, ni = pw * ph;
+            meta[(size_t) bi] = BatchImgMeta{patch_off, pw, ph, pw / 2};
+            for (int q_off = 0; q_off < ni; q_off += br) descs.push_back(FaBlockDesc{patch_off, ni, q_off});
+            patch_off += ni;
+        }
+        const size_t meta_bytes = VitGpuImpl::align256((size_t) B * sizeof(BatchImgMeta));
+        const size_t desc_bytes = VitGpuImpl::align256(descs.size() * sizeof(FaBlockDesc));
+        const size_t aux_total = meta_bytes + desc_bytes;
+        if (!m.ensure_batch_aux(aux_total, err)) return false;
+        std::vector<uint8_t> aux_host(aux_total, 0);
+        std::memcpy(aux_host.data(), meta.data(), (size_t) B * sizeof(BatchImgMeta));
+        std::memcpy(aux_host.data() + meta_bytes, descs.data(), descs.size() * sizeof(FaBlockDesc));
+        if (cudaMemcpy(m.d_batch_aux, aux_host.data(), aux_total, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = std::string("GPU copy failed (batch meta): ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        const BatchImgMeta* d_meta = (const BatchImgMeta*) m.d_batch_aux;
+        const FaBlockDesc* d_descs = (const FaBlockDesc*) ((const uint8_t*) m.d_batch_aux + meta_bytes);
+
+        // Stage 0: GPU-prep all B images into packed d_arena[0 .. n_total * K0].
+        const size_t patch_reserve_bytes = VitGpuImpl::align256((size_t) n_total * K0 * 4);
+        float* const d_patch_base = (float*) m.d_arena;
+        for (int bi = 0; bi < B; ++bi) {
+            const BatchU8Item& it = items[b0 + (size_t) bi];
+            float* const dst_bi = d_patch_base + (size_t) meta[(size_t) bi].patch_off * K0;
+            if (!gpu_prep_one_u8(m, *it.src, item_sz[b0 + (size_t) bi], it.mode, patch_reserve_bytes, dst_bi, err))
+                return false;
+        }
+        if (prof) {
+            (void) cudaDeviceSynchronize();
+            const double now = pclock();
+            pt[0] += now - pmark;
+            pmark = now;
+        }
+
+        VarlenBatchCtx vctx;
+        vctx.d_meta = d_meta;
+        vctx.h_meta = meta.data();
+        vctx.B = B;
+        vctx.d_descs = d_descs;
+        vctx.total_blocks = (int) descs.size();
+        vctx.n_total = n_total;
+        vctx.outs = &outs;
+        vctx.b0 = b0;
+
+        std::vector<float> unused_rows;
+        int unused_nx = 0, unused_ny = 0;
+        if (!encode_from_patch_matrix(m, 0, 0, unused_rows, unused_nx, unused_ny, err, prof, pt, pmark, true, &vctx))
+            return false;
+        b0 = b1;
+    }
+    return true;
+#else
+    return false;
+#endif
 }
 
 }  // namespace strata_vit

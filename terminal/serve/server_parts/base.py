@@ -80,6 +80,23 @@ def write_sve_list(path: Path, parts: list) -> None:
         f.write(payload)
 
 
+def _truthy_env(val: str | None) -> bool:
+    return str(val or "").strip().lower() not in ("", "0", "false", "off", "no")
+
+
+def vision_shm_enabled(env: dict | None = None) -> bool:
+    """Opt-in POSIX SHM / fast vision transport: STRATA_VISION_SHM (0/1) if explicitly set,
+    otherwise follows STRATA_VISION_FAST (default False when both unset)."""
+    source = os.environ if env is None else env
+    raw_shm = source.get("STRATA_VISION_SHM")
+    if raw_shm is not None and str(raw_shm).strip() != "":
+        return _truthy_env(raw_shm)
+    raw_fast = source.get("STRATA_VISION_FAST")
+    if raw_fast is not None and str(raw_fast).strip() != "":
+        return _truthy_env(raw_fast)
+    return False
+
+
 # #458: the trailing effort turn ("effort_position": "end"); low is the template's own sentence, medium (which the
 # template says nothing for: no xhigh sentence is medium there) says it, since the xhigh one stays at the top
 EFFORT_TURN = "<|im_start|>system\n{}<|im_end|>\n"
