@@ -46,6 +46,15 @@ void resize_bicubic(const ImageU8& src, ImageU8& dst, int target_w, int target_h
 // aspect kept (each side rounded up), centred on a black canvas of the target size
 void resize_pad_ceil(const ImageU8& src, ImageU8& dst, Size2 target);
 
+// Resize strategy when a picture's aspect ratio does not match the align-rounded target from smart_resize:
+//   Pad     (default): keep aspect ratio (ceil) and centre on a black canvas (mtmd / legacy Strata behaviour).
+//   Stretch (opt-in, STRATA_VIT_RESIZE=stretch|bicubic|direct): direct bicubic resize to target without black bars.
+enum class VitResizeMode { Pad, Stretch };
+
+// Reads STRATA_VIT_RESIZE (case-insensitive): unset / empty / "pad" -> Pad; "stretch" / "bicubic" / "direct" -> Stretch.
+// Unrecognised values fall back to Pad and, when `warn` is non-null, write a short diagnostic message into `*warn`.
+VitResizeMode vit_resize_mode(std::string* warn = nullptr);
+
 // The whole step 2-4 for a geometry.  min_tokens / max_tokens > 0 replace the geometry's limits (the helper's --min-tokens / --max-tokens).
 // The resized picture (before the normalisation) is returned in `resized` when it is not null (for tests).
 bool prepare_image(const ImageU8& src, const VitGeometry& g, int min_tokens, int max_tokens, PreparedImage& out, std::string& err,

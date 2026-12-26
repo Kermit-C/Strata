@@ -90,8 +90,14 @@ int own_reader_run(const OwnReaderOptions& o) {
         if (own_reader_inject_failure("load")) return fail("cannot load the vision encoder " + o.mmproj + injected, 1);
         if (threads <= 0) threads = (int) std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
     }
-    std::fprintf(stderr, "strata-vision: own tower (%s, %d layers, width %d) loaded in %.1f s, %s\n", geo.projector.c_str(), geo.layers, geo.width,
-                 std::chrono::duration<double>(clock::now() - load_t0).count(), o.gpu ? "on the GPU" : ("on the CPU, " + std::to_string(threads) + " threads").c_str());
+    std::string resize_warn;
+    const VitResizeMode resize_mode = vit_resize_mode(&resize_warn);
+    if (!resize_warn.empty())
+        std::fprintf(stderr, "strata-vision: warning: %s\n", resize_warn.c_str());
+    std::fprintf(stderr, "strata-vision: own tower (%s, %d layers, width %d) loaded in %.1f s, %s%s\n", geo.projector.c_str(), geo.layers, geo.width,
+                 std::chrono::duration<double>(clock::now() - load_t0).count(),
+                 o.gpu ? "on the GPU" : ("on the CPU, " + std::to_string(threads) + " threads").c_str(),
+                 resize_mode == VitResizeMode::Stretch ? ", resize=stretch" : "");
     auto encode = [&](const PreparedImage& prep, std::vector<float>& rows, int& nx, int& ny, std::string& e) {
 #ifdef STRATA_VIT_GPU
         if (gpu) return gpu->encode(prep, rows, nx, ny, e);

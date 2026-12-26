@@ -3383,7 +3383,12 @@ class Vision:
         return Path(tempfile.mkdtemp(prefix="strata-vision-"))
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
-        args = self.reader_args(cfg)
+        env_override = self.env_token_limit(env)
+        self.max_tokens = self.token_limit(cfg, env)
+        if env_override is not None:
+            label = "no limit" if self.max_tokens == 0 else f"{self.max_tokens} image tokens"
+            print(f"[strata] images: STRATA_VISION_MAX_TOKENS={env_override} overrides vision.max_tokens ({label})", flush=True)
+        args = self.reader_args(cfg, env)
         self.dir = self.work_dir()
         self.spawn = (args, log, env)                   # to start it again after an unload
         # AMD: the GPU reader (strata-vision-hip) has the CPU reader (strata-vision, same program, no GPU runtime) to
@@ -3391,7 +3396,7 @@ class Vision:
         # the NVIDIA reader (strata-vision) is the CPU reader too, without --gpu: a GPU reader that does not start, resident or on demand, reads on the
         # processor instead of ending the launch (owner, 2026-11-10); the person's image limit stays
         cpu = vision_reader.cpu_fallback(cfg, same_program=True)
-        self.fallback = (self.reader_args(cpu), log, env) if cpu else None
+        self.fallback = (self.reader_args(cpu, env), log, env) if cpu else None
         self.gpu_spawn, self.cpu_spawn = self.spawn, self.fallback   # an on-demand reader tries the GPU one again at every start
         self.on_cpu = False                             # the CPU reader is what runs (the GPU one did not start, or there was no room)
         self.cpu_only = not cfg.get("gpu")              # a CPU reader by choice: an on-demand start asks the expert cache for nothing
@@ -3409,7 +3414,6 @@ class Vision:
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
-        self.max_tokens = self.token_limit(cfg)
         self.elastic = cfg.get("elastic") is True
         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
@@ -3436,8 +3440,26 @@ class Vision:
         return max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
 
     @staticmethod
-    def token_limit(cfg: dict) -> int:
-        """The --max-tokens of a reader config: its max_tokens, else the default of its kind (GPU 1024, CPU 300)."""
+    def env_token_limit(env: dict | None = None) -> int | None:
+        """Opt-in STRATA_VISION_MAX_TOKENS override (0 = no limit).  None when unset or blank."""
+        raw = (os.environ if env is None else env).get("STRATA_VISION_MAX_TOKENS")
+        if raw is None or not str(raw).strip():
+            return None
+        s = str(raw).strip()
+        try:
+            n = int(s)
+        except ValueError:
+            raise ValueError(f"STRATA_VISION_MAX_TOKENS must be a non-negative integer (got {raw!r})") from None
+        if n < 0:
+            raise ValueError(f"STRATA_VISION_MAX_TOKENS must be a non-negative integer (got {raw!r})")
+        return n
+
+    @staticmethod
+    def token_limit(cfg: dict, env: dict | None = None) -> int:
+        """The --max-tokens of a reader config: STRATA_VISION_MAX_TOKENS when set, else cfg['max_tokens'], else the default of its kind (GPU 1024, CPU 300)."""
+        override = Vision.env_token_limit(env)
+        if override is not None:
+            return override
         if cfg.get("max_tokens") is not None:
             try:
                 return max(0, int(cfg["max_tokens"]))
@@ -3446,14 +3468,14 @@ class Vision:
         return Vision.DEFAULT_MAX_TOKENS["gpu" if cfg.get("gpu") else "cpu"]
 
     @staticmethod
-    def reader_args(cfg: dict) -> list:
+    def reader_args(cfg: dict, env: dict | None = None) -> list:
         absolute = lambda p: os.path.abspath(p) if os.path.dirname(str(p)) else p   # the encoder runs in its own dir (#480)  # noqa: E731
         args = [absolute(cfg["exe"]), "--mmproj", absolute(cfg["mmproj"]), "--model", absolute(cfg["model"])]
         if cfg.get("gpu"):
             args.append("--gpu")
         if cfg.get("threads"):
             args += ["--threads", str(cfg["threads"])]
-        limit = Vision.token_limit(cfg)
+        limit = Vision.token_limit(cfg, env)
         if limit:
             args += ["--max-tokens", str(limit)]
         if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)

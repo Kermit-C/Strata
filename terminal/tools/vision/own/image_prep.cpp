@@ -4,8 +4,10 @@
 #include "image_prep.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #define STBI_NO_STDIO
@@ -38,6 +40,22 @@ bool image_load_file(const std::string& path, ImageU8& out, std::string& err) {
     return image_decode(buf.data(), buf.size(), out, err);
 }
 
+VitResizeMode vit_resize_mode(std::string* warn) {
+    if (warn) warn->clear();
+    const char* raw = std::getenv("STRATA_VIT_RESIZE");
+    if (!raw) return VitResizeMode::Pad;
+    std::string s(raw);
+    const size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return VitResizeMode::Pad;
+    const size_t b = s.find_last_not_of(" \t\r\n");
+    s = s.substr(a, b - a + 1);
+    for (char& ch : s) ch = (char) std::tolower((unsigned char) ch);
+    if (s == "pad") return VitResizeMode::Pad;
+    if (s == "stretch" || s == "bicubic" || s == "direct") return VitResizeMode::Stretch;
+    if (warn) *warn = "unrecognised STRATA_VIT_RESIZE='" + std::string(raw) + "' (expected pad, stretch, bicubic or direct); using pad";
+    return VitResizeMode::Pad;
+}
+
 Size2 prepared_size(int w, int h, const VitGeometry& g, int min_tokens, int max_tokens) {
     const int patch_area = g.patch * g.patch * g.merge * g.merge;
     const int min_px = (min_tokens > 0 ? min_tokens : g.min_tokens) * patch_area;
@@ -50,7 +68,11 @@ bool prepare_image(const ImageU8& src, const VitGeometry& g, int min_tokens, int
     const Size2 t = prepared_size(src.w, src.h, g, min_tokens, max_tokens);
     if (t.w <= 0 || t.h <= 0) { err = "the picture has no usable size"; return false; }
     ImageU8 r;
-    resize_pad_ceil(src, r, t);
+    if (vit_resize_mode() == VitResizeMode::Stretch) {
+        resize_bicubic(src, r, t.w, t.h);
+    } else {
+        resize_pad_ceil(src, r, t);
+    }
     out.w = t.w;
     out.h = t.h;
     const size_t n = (size_t) t.w * t.h;

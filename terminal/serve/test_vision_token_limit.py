@@ -5,20 +5,29 @@ picture that came back over 4 times the limit.
     python -m unittest serve.test_vision_token_limit
 """
 import io
+import os
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
 
 import serve.server as server
 
 BASE = {"exe": "strata-vision", "mmproj": "m.gguf", "model": "t.gguf"}
 
 
-def limit_of(cfg):
-    args = server.Vision.reader_args(cfg)
+def limit_of(cfg, env=None):
+    args = server.Vision.reader_args(cfg, env)
     return int(args[args.index("--max-tokens") + 1]) if "--max-tokens" in args else None
 
 
 class TokenLimit(unittest.TestCase):
+    def setUp(self):
+        # isolate tests from any STRATA_VISION_MAX_TOKENS set in the outer shell
+        p = mock.patch.dict(os.environ, {}, clear=False)
+        p.start()
+        os.environ.pop("STRATA_VISION_MAX_TOKENS", None)
+        self.addCleanup(p.stop)
+
     def test_a_config_without_max_tokens_gets_the_default_of_its_kind(self):
         self.assertEqual(limit_of({**BASE, "gpu": True}), 1024)
         self.assertEqual(limit_of({**BASE, "gpu": False}), 300)
@@ -37,6 +46,42 @@ class TokenLimit(unittest.TestCase):
     def test_min_tokens_is_unchanged(self):
         args = server.Vision.reader_args({**BASE, "gpu": True, "min_tokens": 768})
         self.assertEqual(args[args.index("--min-tokens") + 1], "768")
+
+    def test_env_override_replaces_config_and_default(self):
+        cfg = {**BASE, "gpu": True, "max_tokens": 1024}
+        with mock.patch.dict(os.environ, {"STRATA_VISION_MAX_TOKENS": "2048"}):
+            self.assertEqual(server.Vision.token_limit(cfg), 2048)
+            self.assertEqual(limit_of(cfg), 2048)
+        # explicit env dict (e.g., from vision_env) also overrides
+        self.assertEqual(server.Vision.token_limit(cfg, {"STRATA_VISION_MAX_TOKENS": " 4096 "}), 4096)
+        self.assertEqual(limit_of(cfg, {"STRATA_VISION_MAX_TOKENS": "4096"}), 4096)
+
+    def test_env_override_blank_preserves_config(self):
+        cfg = {**BASE, "gpu": True, "max_tokens": 1024}
+        with mock.patch.dict(os.environ, {"STRATA_VISION_MAX_TOKENS": "   "}):
+            self.assertEqual(server.Vision.token_limit(cfg), 1024)
+            self.assertEqual(limit_of(cfg), 1024)
+
+    def test_env_override_zero_removes_limit_and_updates_elastic_room(self):
+        cfg = {**BASE, "gpu": True, "max_tokens": 1024}
+        with mock.patch.dict(os.environ, {"STRATA_VISION_MAX_TOKENS": "0"}):
+            self.assertEqual(server.Vision.token_limit(cfg), 0)
+            self.assertIsNone(limit_of(cfg))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                v = server.Vision(cfg, lazy=True)
+            self.addCleanup(v.shutdown)
+            self.assertEqual(v.max_tokens, 0)
+            self.assertNotIn("--max-tokens", v.spawn[0])
+            self.assertEqual(v.elastic_mib, server.Vision.elastic_ask_mib(cfg, 0))
+            self.assertGreater(v.elastic_mib, server.Vision.elastic_ask_mib(cfg, 1024))
+            self.assertIn("STRATA_VISION_MAX_TOKENS=0", out.getvalue())
+
+    def test_env_override_invalid_raises_value_error(self):
+        cfg = {**BASE, "gpu": True, "max_tokens": 1024}
+        for bad in ("abc", "-1", "12.5"):
+            with self.assertRaises(ValueError):
+                server.Vision.token_limit(cfg, {"STRATA_VISION_MAX_TOKENS": bad})
 
 
 class Warn(unittest.TestCase):
