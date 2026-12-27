@@ -386,6 +386,7 @@ void session_release(SessionState& s) {
     s.gdn_defer_device = -1;
     s.gdn_defer_layers = 0;
     s.gdn_defer_state_stride = 0;
+    s.resink_evict.reset();
     session_gdn_elastic_release(s);
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         QsaState& qs = s.qsa_states[s.qsa_ord0 + j];
@@ -434,6 +435,13 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     if (!s.reset_gdn_deferred(stream)) { std::fprintf(stderr, "session_zero: deferred GDN reset failed\n"); std::abort(); }
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
+    if (s.resink_evict) {
+        s.resink_evict->last_q_idx_valid = false;
+        if (s.resink_evict->pinned_sink_blk_dev != nullptr && s.resink_evict->n_slots > 0) {
+            cudaMemsetAsync(s.resink_evict->pinned_sink_blk_dev, 0xff,
+                            (size_t) s.resink_evict->n_slots * sizeof(int64_t), cs);
+        }
+    }
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
     // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,
     // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls

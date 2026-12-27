@@ -287,6 +287,35 @@ void shared_kv_truncate(SessionState& s, int64_t upto_cells, void* stream) {
     shared_kv_release_from(*s.shared_kv, keep_pages, stream);
 }
 
+int64_t shared_kv_evict_pages(SessionState& s, const std::vector<int32_t>& logical_pages, void* stream) {
+    if (!s.shared_kv || !s.shared_kv->arena || s.shared_kv->host_page_table == nullptr || logical_pages.empty())
+        return 0;
+    SharedKvBinding& b = *s.shared_kv;
+    SharedKvArena& a = *b.arena;
+    int64_t lo = b.max_pages, hi = -1, freed = 0;
+    {
+        std::lock_guard<std::mutex> lk(a.mu);
+        freed = a.core.evict_pages(b.host_page_table, b.active_pages, logical_pages);
+        for (int32_t lp : logical_pages) {
+            if (lp >= 0 && lp < b.active_pages) {
+                if (lp < lo) lo = lp;
+                if (lp > hi) hi = lp;
+            }
+        }
+    }
+    if (hi >= lo) {
+        try {
+            const OnDevice on(a.device);
+            dpct::queue_ptr cs = strata::q_of(stream);
+            const size_t n_up = (size_t) (hi - lo + 1);
+            cs->memcpy(b.dev_page_table + lo, b.host_page_table + lo, n_up * sizeof(int32_t));
+        } catch (const sycl::exception& exc) {
+            std::fprintf(stderr, "shared_kv_pool: evict_pages page_table H2D failed: %s\n", exc.what());
+        }
+    }
+    return freed;
+}
+
 int64_t shared_kv_estimate_write_pages(const SessionState& s, int64_t pos0, int64_t n_tokens) {
     if (!s.shared_kv || !s.shared_kv->arena || n_tokens <= 0) return 0;
     SharedKvBinding& b = *s.shared_kv;
@@ -354,6 +383,31 @@ bool shared_kv_prepare_write(SessionState& s, int64_t pos0, int64_t n_tokens, vo
     return shared_kv_prepare_write(*s.shared_kv, pos0, n_tokens, stream, err);
 }
 
+bool shared_kv_prepare_restore(SharedKvBinding& b, int64_t upto_cells, const std::vector<uint8_t>& evicted_mask,
+                               void* stream, std::string& err) {
+    if (upto_cells <= 0 || !b.arena) return true;
+    if (evicted_mask.empty()) return shared_kv_prepare_write(b, 0, upto_cells, stream, err);
+    SharedKvArena& a = *b.arena;
+    SharedKvPrepareResult res;
+    {
+        std::lock_guard<std::mutex> lk(a.mu);
+        res = a.core.prepare_restore(b.host_page_table, b.max_pages, b.active_pages, upto_cells, evicted_mask, err);
+    }
+    if (!res.ok) return false;
+    if (res.dirty_hi < res.dirty_lo) return true;
+    try {
+        const OnDevice on(a.device);
+        dpct::queue_ptr cs = strata::q_of(stream);
+        const size_t n_upload = (size_t) (res.dirty_hi - res.dirty_lo + 1);
+        cs->memcpy(b.dev_page_table + res.dirty_lo, b.host_page_table + res.dirty_lo,
+                   n_upload * sizeof(int32_t));
+    } catch (const sycl::exception& exc) {
+        err = std::string("shared_kv_pool: prepare_restore page_table H2D failed: ") + exc.what();
+        return false;
+    }
+    return true;
+}
+
 bool shared_kv_share_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t upto_cells, void* stream,
                             std::string& err) {
     if (!from.arena || !to.arena || from.arena != to.arena) {
@@ -391,13 +445,14 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
     if (&from == &to) return true;
     SharedKvArena& a = *from.arena;
     std::vector<int32_t> src_pages, dst_pages;
+    int64_t upload_pages = 0;
     {
         std::lock_guard<std::mutex> lk(a.mu);
         if (!a.core.clone_prefix(from.host_page_table, from.max_pages, to.host_page_table, to.max_pages,
                                  to.active_pages, upto_cells, src_pages, dst_pages, err))
             return false;
+        upload_pages = to.active_pages;
     }
-    const int64_t n_pages = (int64_t) src_pages.size();
     std::vector<SharedKvCopyRun> runs;
     shared_kv_coalesce_copy_runs(src_pages, dst_pages, runs);
 
@@ -414,8 +469,8 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
                 }
             }
         }
-        if (n_pages > 0) {
-            cs->memcpy(to.dev_page_table, to.host_page_table, (size_t) n_pages * sizeof(int32_t));
+        if (upload_pages > 0) {
+            cs->memcpy(to.dev_page_table, to.host_page_table, (size_t) upload_pages * sizeof(int32_t));
         }
     } catch (const sycl::exception& exc) {
         err = std::string("shared_kv_pool: clone_prefix failed: ") + exc.what();

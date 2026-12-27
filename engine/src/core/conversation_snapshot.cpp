@@ -601,7 +601,20 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     if (st.shared_kv) {
         image.dev_tag = 0;
+        image.evicted_pages.clear();
         const int64_t n_pages = l.cells / l.page_size;
+        if (st.shared_kv->host_page_table != nullptr && n_pages > 0) {
+            bool any_evicted = false;
+            for (int64_t p = 0; p < n_pages; ++p) {
+                if (st.shared_kv->host_page_table[p] == kSharedKvEvictedPage) { any_evicted = true; break; }
+            }
+            if (any_evicted) {
+                image.evicted_pages.assign((size_t) n_pages, 0u);
+                for (int64_t p = 0; p < n_pages; ++p) {
+                    if (st.shared_kv->host_page_table[p] == kSharedKvEvictedPage) image.evicted_pages[(size_t) p] = 1u;
+                }
+            }
+        }
         for (size_t i = 0; i < 4; ++i) {
             dst[i]->resize(sizes[i]);
             if (sizes[i] == 0) continue;
@@ -880,7 +893,8 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         conversation_park_join();
         if (st.shared_kv_layer_idx == 0) {
             shared_kv_release_from(*st.shared_kv, 0, nullptr);
-            if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, nullptr, error)) return false;
+            if (upto > 0 && !shared_kv_prepare_restore(*st.shared_kv, upto, image.evicted_pages, nullptr, error))
+                return false;
         }
         const int64_t n_pages = (upto + image.page_size - 1) / image.page_size;
         for (size_t i = 0; i < 4; ++i) {
@@ -957,7 +971,8 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         conversation_park_join();
         if (st.shared_kv_layer_idx == 0) {
             shared_kv_release_from(*st.shared_kv, 0, nullptr);
-            if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, nullptr, error)) return false;
+            if (upto > 0 && !shared_kv_prepare_restore(*st.shared_kv, upto, image.evicted_pages, nullptr, error))
+                return false;
         }
         const int64_t n_pages = l.cells / l.page_size;
         for (size_t i = 0; i < 4; ++i) {
