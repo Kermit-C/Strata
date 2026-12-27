@@ -26597,7 +26597,75 @@ int main(int argc, char** argv) {
             // waited for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
             // STRATA_REFILL_SERIAL=1: stage after stage, as 0.1.30/0.1.31.
             static const bool refill_serial = std::getenv("STRATA_REFILL_SERIAL") != nullptr;
+            // Opt-in STRATA_REFILL_ASYNC=1 (default OFF): after the final batched prefill cut on a single GPU, issue
+            // the lent-slot DMA refill immediately on the copy stream while keeping host_res/d_res = -1 for those
+            // tail slots, so checkpoint_at + read_windows + first_window emit token 0 without stalling on refill;
+            // synchronize and publish host_res/d_res right after token 0 is flushed to stdout (before window #2).
+            static const bool refill_async_env = [] {
+                const char* v = std::getenv("STRATA_REFILL_ASYNC");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            bool refill_in_flight = false;
+            Clock::time_point refill_async_t0{};
+            auto refill_start_async = [&](std::string& e) -> bool {
+                if (refill_in_flight || pf_parts.size() != 1 || pf_parts[0].lent.empty() || refill_blocking()) return true;
+                PfPart& p = pf_parts[0];
+                refill_async_t0 = Clock::now();
+                tr("refill async start", (long long) p.lent.size());
+                const strata::core::OnDevice on(p.dev);
+                if (p.cache != nullptr && p.first_now >= 0 && !p.cache->scrub_loan_boundary(p.first_now, e)) return false;
+#if defined(STRATA_HAVE_Q4S)
+                const auto& rlay = strata::kernels::cpu::expert_layout();
+                for (const auto& [i, slot] : p.lent) {
+                    strata::core::BlobPart parts[3];
+                    const bool want_parts = rlay.sk || refill_parts;
+                    const int np = want_parts ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
+                    if (np > 0) {
+                        if (!p.cache->fill_slot_queued_parts(slot, parts, np, e)) return false;
+                        continue;
+                    }
+                    const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+                    const int64_t nb = (int64_t) rlay.blob_bytes(i / g.n_expert, i % g.n_expert);
+                    if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) return false;
+                    srcp->note_async_read(b, nullptr);
+                }
+#else
+                for (const auto& [i, slot] : p.lent) {
+                    strata::core::BlobPart parts[3];
+                    const int np = refill_parts ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
+                    if (np > 0) {
+                        if (!p.cache->fill_slot_queued_parts(slot, parts, np, e)) return false;
+                        continue;
+                    }
+                    const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+                    const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+                    if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) return false;
+                    srcp->note_async_read(b, nullptr);
+                }
+#endif
+                refill_in_flight = true;
+                return true;
+            };
+            auto refill_finish_async = [&](std::string& e) -> bool {
+                if (!refill_in_flight) return true;
+                PfPart& p = pf_parts[0];
+                const int64_t n_lent = (int64_t) p.lent.size();
+                const auto t_wait = Clock::now();
+                for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;
+                if (!refill_wait(p, e)) return false;
+                res_upload();
+                refill_in_flight = false;
+                if (trace) {
+                    std::fprintf(stderr, "strata trace: async refilled %lld slots (wait %.1f ms, total %.1f ms)\n",
+                                 (long long) n_lent,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t_wait).count(),
+                                 std::chrono::duration<double, std::milli>(Clock::now() - refill_async_t0).count());
+                    std::fflush(stderr);
+                }
+                return true;
+            };
             auto refill = [&](std::string& e) -> bool {
+                if (refill_in_flight) return refill_finish_async(e);
                 const auto t_rf = Clock::now();
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
@@ -26652,6 +26720,7 @@ int main(int argc, char** argv) {
             bool itl_lent_capped = false;
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
+                if (refill_in_flight && !refill_finish_async(e)) return false;
                 seg_lend = 0;
                 itl_lent_capped = false;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
@@ -28224,12 +28293,26 @@ int main(int argc, char** argv) {
             // admission's first token, every expert of every stage in VRAM (the zero-doorbell graphs, no loan, no swap)
             // and the serial loop with nothing else reading its windows
             int64_t merge_at = -1;
+            static const bool solo_merge_first_env = [] {
+                const char* v = std::getenv("STRATA_SOLO_MERGE_FIRST");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
             auto merge_from = [&](int64_t a0, int64_t to) -> int64_t {
-                if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
-                if (hist_n > 0 && !pen_prompt) return -1;   // #4590: the merged window's prompt rows would join the reply-only penalty window
                 if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at) return -1;
-                if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
+                if (hist_n > 0 && !pen_prompt) return -1;   // #4590: the merged window's prompt rows would join the reply-only penalty window
                 if (std::getenv("STRATA_LOGPOS") != nullptr) return -1;
+                if (solo_merge_first_env && admit_slot < 0 && !batch_mtp && !pipe && stages.empty() && !peer.valid() &&
+                    !remote_caches && !remote_opt && !fs_swap && !clone_admission && !o.draft_auto) {
+                    // Solo opt-in: merge the final short plain-text tail [a0, n-1) with token n-1 into first_window.
+                    // Caller guarantees windows_ok(a0, n-1), so [a0, n-1) has no image rows; verify token n-1 as well.
+                    if (sp.embd_rows != nullptr && sp.embd_rows[n - 1] != nullptr) return -1;
+                    int mt = std::min(strata::kernels::kVerifyMaxT, ver.max_t());
+                    if (S_mtp > 1) mt = std::min(mt, S_mtp);   // stay within captured MTP window sizes
+                    if (mt < 2 || n - a0 > mt) return -1;
+                    return a0;
+                }
+                if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
+                if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
                 if (host_res.empty() || !pending.empty() ||
                     std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; }))
                     return -1;
@@ -28241,12 +28324,16 @@ int main(int argc, char** argv) {
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
             };
+            const bool allow_async_refill = refill_async_env && pf_parts.size() == 1 && !refill_blocking() &&
+                                            !pipe && !clone_admission && !multi_gpu && stages.empty() &&
+                                            !peer.valid() && !o.prefill_head_alias;
             bool shared_kv_oom_abort = false;
-            for (const int64_t to : cuts) {
+            for (size_t ci = 0; ci < cuts.size(); ++ci) {
+                const int64_t to = cuts[ci];
                 if (to <= at) continue;
                 err.clear();
                 const bool win = windows_ok(at, to);
-                if (win && !refill(err)) {
+                if (win && !refill_in_flight && !refill(err)) {
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
                 }
@@ -28320,6 +28407,22 @@ int main(int argc, char** argv) {
                 if (trace && to == message_at)
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
+                // Start async lent-slot refill AFTER checkpoint_at() so checkpoint's cudaDeviceSynchronize() does not
+                // stall waiting on the copy stream; refill DMA then overlaps with the final window(s) and first token.
+                if (allow_async_refill && !win && !pf_parts[0].lent.empty()) {
+                    bool more_batched = false;
+                    int64_t probe = at;
+                    for (size_t cj = ci + 1; cj < cuts.size(); ++cj) {
+                        const int64_t nxt = cuts[cj];
+                        if (nxt <= probe) continue;
+                        if (!windows_ok(probe, nxt)) { more_batched = true; break; }
+                        probe = nxt;
+                    }
+                    if (!more_batched && !refill_start_async(err)) {
+                        std::printf("ERR starting async refill failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                }
             }
             // Solo->slot handoff (read_from == n - 1): the lead request had 0 prompt tokens to read so read_part()
             // never ran, leaving waiting BCO followers unserved in co_set. Read all followers together in one pass!
@@ -28451,7 +28554,7 @@ int main(int argc, char** argv) {
                 }
                 co_set.clear();
             }
-            if (!refill(err)) {
+            if ((!refill_in_flight || cancelled || shared_kv_oom_abort || clone_admission || !co_set.empty()) && !refill(err)) {
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
             }
@@ -30885,7 +30988,7 @@ int main(int argc, char** argv) {
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
-                if (!drive.d.usage.empty() && !tier_rests() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+                if (!refill_in_flight && !drive.d.usage.empty() && !tier_rests() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
@@ -30985,6 +31088,13 @@ int main(int argc, char** argv) {
                 }
 #endif
                 std::fflush(stdout);
+                if (refill_in_flight) {
+                    if (adapt_thr.joinable()) adapt_thr.join();
+                    if (!refill_finish_async(err)) {
+                        std::printf("ERR finishing async refill failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                }
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
@@ -31158,6 +31268,10 @@ int main(int argc, char** argv) {
             }
             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
+            if (refill_in_flight && !refill_finish_async(err)) {
+                std::printf("ERR finishing async refill failed: %s\n", err.c_str());
+                return 1;
+            }
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
             if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
             if (use_df2 && r97_tdump.active()) r97_tdump.end_request();

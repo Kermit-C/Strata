@@ -7487,12 +7487,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool sort_full = !sort_all && use_mmq && mmq_plan().group_sort[(size_t) l] &&
                                                order.size() >= (size_t) MMQ_GROUP;
                         const int32_t* layer_res = m.host_res && m.cache ? m.host_res + (size_t) l * m.g->n_expert : nullptr;
+                        const bool fz_staged_sort_ok = tier_sort && !stream_all && lay.native &&
+                                                       strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on());
                         if (detail::mmq_resident_sort_eligible(tier_sort || ((sort_all || sort_full) && on_peer.empty()), use_mmq, lay.native,
                                 m.cache != nullptr, layer_res, m.g->n_expert, stream_all,
 #ifdef STRATA_WITH_LOOP
-                                !stream_all || seq_start[sidx] == seq_start[sidx + 1], tier_sort)) {
+                                !stream_all || seq_start[sidx] == seq_start[sidx + 1], tier_sort, fz_staged_sort_ok)) {
 #else
-                                !stream_all || seq_start[(size_t) l] == seq_start[(size_t) l + 1], tier_sort)) {
+                                !stream_all || seq_start[(size_t) l] == seq_start[(size_t) l + 1], tier_sort, fz_staged_sort_ok)) {
 #endif
                             std::vector<char> layer_pin;
                             if (tier_sort && !stream_all && m.src != nullptr) {
@@ -8775,7 +8777,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (fz_staged) {   // P4-SMALL: the batch's experts where they are; its two products and SwiGLU at its last expert
                                 fz_b.blob[j - fz_j0] = blob_dev;
                                 if (slot >= 0) { gg_ents[gg_nslots] = cur_entry; gg_slots[gg_nslots++] = slot; }
-                                if (j + 1 - fz_j0 < (size_t) fused::kMaxBatch && gg_nslots < MMQ_GROUP && j + 1 < order.size()) return true;
+                                // Under STRATA_MMQ_TIER_SORT=1, flush the Tier-0 (VRAM resident) batch right before the
+                                // first Tier-1 (streamed) expert so all resident experts launch immediately with zero
+                                // wait_copied stall while m.copy prefetches Tier-1 experts in parallel.
+                                const bool tier_boundary = tier_sort && gg_nslots == 0 && j + 1 < order.size() &&
+                                                           !(m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + order[j + 1]] >= 0);
+                                if (!tier_boundary && j + 1 - fz_j0 < (size_t) fused::kMaxBatch && gg_nslots < MMQ_GROUP && j + 1 < order.size()) return true;
                                 if (gg_nslots > 0) {   // the copies land in order: the last one covers the others
                                     pt.mark(kPfWaitCopy, cs);
                                     wait_copied(gg_ents[gg_nslots - 1], (size_t) gg_slots[gg_nslots - 1]);

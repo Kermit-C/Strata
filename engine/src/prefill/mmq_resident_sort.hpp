@@ -63,14 +63,15 @@ inline size_t mmq_resident_sort_span(size_t n, size_t group, bool keep_tail) {
 inline bool mmq_resident_sort_eligible(bool requested, bool use_mmq, bool native_layout, bool has_cache,
                                        const int32_t* layer_resident, int64_t n_expert,
                                        bool stream_all, bool layer_stream_empty,
-                                       bool allow_staged_tiers = false) {
+                                       bool allow_staged_tiers = false,
+                                       bool fz_staged_ok = false) {
     // native-layout packs too: slot/src/off are built the same way for both layouts, and nothing reads off[e + 1] as a
     // count (4x GP100, sm_60: 1.2K prompt 7.27 -> 5.32 s, 35K 63.3 -> 54.1 s, the same bits)
     (void) native_layout;
-    if (!requested || !use_mmq || n_expert <= 0) return false;
+    if (!requested || (!use_mmq && !fz_staged_ok) || n_expert <= 0) return false;
     // In the staged walk (!stream_all) with STRATA_MMQ_TIER_SORT=1, bounds_host, Stager jobs (job_of), and stage_one
     // are all built after `order` is finalized and index by `order[j]` directly, so partially cached and uncached
-    // layers are eligible too.
+    // layers are eligible too (including STRATA_PF_OWN_ONLY builds running the fz_staged entry).
     if (allow_staged_tiers && !stream_all) return true;
     // In the streamed walk (stream_all) or resident-only sort, non-resident experts stream in fixed ascending ID order
     // (`seq`), so only layers whose experts are all VRAM-resident may reorder `order`.
