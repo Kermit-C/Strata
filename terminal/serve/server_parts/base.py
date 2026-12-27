@@ -84,9 +84,12 @@ def _truthy_env(val: str | None) -> bool:
     return str(val or "").strip().lower() not in ("", "0", "false", "off", "no")
 
 
-def vision_shm_enabled(env: dict | None = None) -> bool:
-    """Opt-in POSIX SHM / fast vision transport: STRATA_VISION_SHM (0/1) if explicitly set,
-    otherwise follows STRATA_VISION_FAST (default False when both unset)."""
+def vision_shm_enabled(env: dict | None = None, *, platform: str | None = None) -> bool:
+    """POSIX SHM / fast vision transport:
+    1. Explicit STRATA_VISION_SHM (0/1) wins.
+    2. Explicit STRATA_VISION_FAST (0/1) wins.
+    3. STRATA_AUTO_OPT=0 or STRATA_DEFAULTS=026 disables auto default (False).
+    4. Otherwise enabled by default on Linux (falls back cleanly if /dev/shm is unavailable), False elsewhere."""
     source = os.environ if env is None else env
     raw_shm = source.get("STRATA_VISION_SHM")
     if raw_shm is not None and str(raw_shm).strip() != "":
@@ -94,7 +97,13 @@ def vision_shm_enabled(env: dict | None = None) -> bool:
     raw_fast = source.get("STRATA_VISION_FAST")
     if raw_fast is not None and str(raw_fast).strip() != "":
         return _truthy_env(raw_fast)
-    return False
+    raw_auto = source.get("STRATA_AUTO_OPT")
+    if raw_auto is not None and str(raw_auto).strip() != "" and not _truthy_env(raw_auto):
+        return False
+    if str(source.get("STRATA_DEFAULTS") or "").strip() == "026":
+        return False
+    plat = sys.platform if platform is None else platform
+    return str(plat).startswith("linux")
 
 
 # #458: the trailing effort turn ("effort_position": "end"); low is the template's own sentence, medium (which the

@@ -1554,26 +1554,37 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     bool pascal = false;
     bool can_cuda_fa = false;
     bool can_fa_f16acc = false;
+    bool auto_cuda_fast = false;
+    bool consumer_f16acc = false;
+    int cc_major = 0, cc_minor = 0;
     {   // Pascal (compute capability 6.x): the larger score chunk below; BF16 matrices take K_HF as on every other CUDA card (see bf16_mode).
-        // sm_75+ with head_dim <= 96 and head_dim % 8 == 0 is eligible for opt-in CUDA Tensor Core FlashAttention (STRATA_VIT_CUDA_FA).
-        // sm_80+ is eligible for 2x-rate FP16 per-tile MMA accum (STRATA_VIT_FA_F16ACC).
+        // sm_75+ with head_dim <= 96 and head_dim % 8 == 0 is eligible for CUDA Tensor Core FlashAttention (STRATA_VIT_CUDA_FA).
+        // sm_80+ is eligible for FP16 per-tile MMA accum (STRATA_VIT_FA_F16ACC).
+        // Consumer GeForce / workstation Ampere, Ada, and Blackwell (sm_86, sm_89, sm_120, sm_121) have 2x FP16-accum Tensor Core
+        // throughput vs FP32-accum, so they enable FA_F16ACC and GEMM_F16ACC by default; datacenter sm_80/90/100 run FP32-accum
+        // at full rate and keep FP32-accum by default. STRATA_VISION_FAST=0 / STRATA_AUTO_OPT=0 / STRATA_DEFAULTS=026 restore baseline.
         cudaDeviceProp p;
         if (cudaGetDeviceProperties(&p, device) == cudaSuccess) {
+            cc_major = p.major;
+            cc_minor = p.minor;
+            const int cc = p.major * 10 + p.minor;
             if (p.major == 6) pascal = true;
-            if ((p.major > 7 || (p.major == 7 && p.minor >= 5)) && g.head_dim <= kVitGpuMaxHeadDim && (g.head_dim % 8 == 0))
+            if (cc >= 75) auto_cuda_fast = true;
+            if (cc >= 75 && g.head_dim <= kVitGpuMaxHeadDim && (g.head_dim % 8 == 0))
                 can_cuda_fa = true;
             if (p.major >= 8 && can_cuda_fa) can_fa_f16acc = true;
+            if (cc == 86 || cc == 89 || cc == 120 || cc == 121) consumer_f16acc = true;
         }
         (void) cudaGetLastError();
     }
-    const bool want_cuda_fa = vit_env_flag("STRATA_VIT_CUDA_FA", true);
+    const bool want_cuda_fa = vit_env_flag("STRATA_VIT_CUDA_FA", true, auto_cuda_fast);
     m.cuda_fa = want_cuda_fa && can_cuda_fa;
-    m.fa_f16acc = m.cuda_fa && can_fa_f16acc && vit_env_flag("STRATA_VIT_FA_F16ACC", true);
-    m.full_batch = vit_env_flag("STRATA_VIT_FULL_BATCH", true);
-    m.gpu_prep = vit_env_flag("STRATA_VIT_GPU_PREP", true);
-    m.use_cublaslt = vit_env_flag("STRATA_VIT_CUBLASLT", true);
-    m.gemm_f16acc = vit_env_flag("STRATA_VIT_GEMM_F16ACC", false);   // default OFF even under STRATA_VISION_FAST=1 (A/B opt-in)
-    m.batch_on = vit_env_flag("STRATA_VIT_BATCH", true);
+    m.fa_f16acc = m.cuda_fa && can_fa_f16acc && vit_env_flag("STRATA_VIT_FA_F16ACC", true, auto_cuda_fast && consumer_f16acc);
+    m.full_batch = vit_env_flag("STRATA_VIT_FULL_BATCH", true, auto_cuda_fast);
+    m.gpu_prep = vit_env_flag("STRATA_VIT_GPU_PREP", true, auto_cuda_fast);
+    m.use_cublaslt = vit_env_flag("STRATA_VIT_CUBLASLT", true, auto_cuda_fast);
+    m.gemm_f16acc = vit_env_flag("STRATA_VIT_GEMM_F16ACC", consumer_f16acc, auto_cuda_fast && consumer_f16acc);
+    m.batch_on = vit_env_flag("STRATA_VIT_BATCH", true, auto_cuda_fast);
     if (const char* e = std::getenv("STRATA_VIT_BATCH_MAX_PATCHES")) {
         const int v = std::atoi(e);
         if (v >= 256) { m.batch_max_patches = v; m.batch_max_patches_env = true; }
@@ -1609,7 +1620,8 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
 #if !defined(STRATA_VIT_HIP)
     m.cuda_lt_setup();
     if (m.cuda_fa || m.full_batch || m.gpu_prep || m.use_cublaslt || m.gemm_f16acc || m.batch_on || (want_cuda_fa && !can_cuda_fa))
-        std::fprintf(stderr, "strata-vision: CUDA fast flags: cuda_fa=%s, full_batch=%d, gpu_prep=%d, cublaslt=%d, gemm_f16acc=%d, batch=%d\n",
+        std::fprintf(stderr, "strata-vision: CUDA sm_%d%d fast flags: cuda_fa=%s, full_batch=%d, gpu_prep=%d, cublaslt=%d, gemm_f16acc=%d, batch=%d\n",
+                     cc_major, cc_minor,
                      m.cuda_fa ? (m.fa_f16acc ? "on(f16acc)" : "on(f32acc)") : (want_cuda_fa ? "unavailable(<sm_75 or hd%8!=0)" : "off"),
                      m.full_batch ? 1 : 0, m.gpu_prep ? 1 : 0, m.use_cublaslt ? 1 : 0, m.gemm_f16acc ? 1 : 0,
                      (m.batch_on && m.cuda_fa && m.full_batch && m.gpu_prep) ? 1 : 0);

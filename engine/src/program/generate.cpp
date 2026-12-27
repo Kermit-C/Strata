@@ -4984,6 +4984,46 @@ int main(int argc, char** argv) {
     r9700_exact_default_off_on_q4s(o.pack);   // AMD-ONE: before the first read of STRATA_R9700_Q4 (the next line)
     q4s_wmma_share_auto_off(o.pack);          // AMD-ONE: before the prefill reads STRATA_PREFILL_CPU_SHARE
 #endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    // Apply SM-aware and universal CUDA auto-opt defaults BEFORE SuffixDrafter/r9700_q4_draft_part so static
+    // caches (including kqp_cuda_request()) observe the resolved defaults on first read.
+    {
+        int nd = 0;
+        if (cudaGetDeviceCount(&nd) == cudaSuccess && nd > 0) {
+            int m0 = 0, n0 = 0;
+            bool same = cudaDeviceGetAttribute(&m0, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&n0, cudaDevAttrComputeCapabilityMinor, 0) == cudaSuccess;
+            int lo_m = m0, lo_n = n0;
+            for (int d = 1; d < nd; ++d) {
+                int m = 0, n = 0;
+                const bool ok = cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                                cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess;
+                if (!ok || m != m0 || n != n0) same = false;
+                if (ok && (m < lo_m || (m == lo_m && n < lo_n))) { lo_m = m; lo_n = n; }
+            }
+            const char* pv = std::getenv("STRATA_PRIMARY_DEVICE");
+            const int pd = (pv != nullptr && std::atoi(pv) > 0 && std::atoi(pv) < nd) ? std::atoi(pv) : 0;
+            cudaDeviceProp mp{};
+            uint64_t main_vram = 0;
+            int main_sms = 0, main_smem_optin = 0;
+            bool main_integrated = false;
+            if (cudaGetDeviceProperties(&mp, pd) == cudaSuccess) {
+                main_vram = (uint64_t) mp.totalGlobalMem;
+                main_sms = mp.multiProcessorCount;
+                main_integrated = mp.integrated != 0;
+            } else (void) cudaGetLastError();
+            if (cudaDeviceGetAttribute(&main_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, pd) != cudaSuccess) {
+                main_smem_optin = 0;
+                (void) cudaGetLastError();
+            }
+#if defined(CUDART_VERSION)
+            strata::core::apply_nv_auto_opt(lo_m, lo_n, same, main_vram, main_sms, main_smem_optin, main_integrated, CUDART_VERSION);
+#else
+            strata::core::apply_nv_auto_opt(lo_m, lo_n, same, main_vram, main_sms, main_smem_optin, main_integrated, 0);
+#endif
+        } else (void) cudaGetLastError();
+    }
+#endif
 #ifdef STRATA_RTX30_CUDA
     strata::spec::SuffixDrafter::set_v2_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX", true) || strata::core::kqp_amd_active() ||
                                                  strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SUFFIX", true));   // REVIEW-NV M3: the released suffix index unless R9700 / KQP-AMD / RTX30 or the main card takes the #8211 defaults (below)

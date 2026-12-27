@@ -49,6 +49,28 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 /// Sets `nv_default_env(major, minor)` in this process's environment where the user has not set the variable, prints one line to
 /// stderr when it set anything, and returns the names it set.  main_vram_bytes: the engine's main card's memory (see nv_default_env); 0 = not given.
 std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes = 0, int cudart_version = 0);
+
+/// Automatic SM-aware and universal CUDA optimization defaults (separate from the legacy nv_default_env table so existing
+/// table pins stay unchanged).  STRATA_AUTO_OPT=0 or STRATA_DEFAULTS=026 disables the entire table; a switch the user already
+/// set (to any value, including 0/off) is never overwritten.
+///   - Universal CUDA (all visible CUDA GPUs, min_major >= 6, single or mixed-arch multi-GPU):
+///     STRATA_PLE_MT=1, STRATA_PARK_FAST_SYNC=1, STRATA_KV_GROW_FREE_FIRST=1,
+///     STRATA_MMQ_TIER_SORT=1, STRATA_REFILL_ASYNC=1, STRATA_SOLO_MERGE_FIRST=1, STRATA_VISION_SHM=1.
+///   - SM-specific (when same_arch is true and that SM's STRATA_SMxx_PERF=0 is not set):
+///     - sm_120 (RTX 50 / PRO Blackwell) with CUDA 13.0+: STRATA_PF_MXFP8_MOE=1; plus STRATA_PF_MXFP8=1 when
+///       main_vram_bytes > 20 GiB, else STRATA_PF_DENSE_MODE=native_i8.
+///     - sm_80 / sm_86 / sm_89 / sm_90 / sm_100 / sm_103 / sm_121 (and sm_120 on CUDA < 13.0):
+///       STRATA_PF_DENSE_MODE=native_i8.
+///     - Discrete sm_86 / sm_89 / sm_120 meeting kqp_cuda_card_props_ok (>=28 SMs, >=7 GiB, >=96 KiB opt-in smem):
+///       STRATA_KQP_CUDA=1 (0-ULP bit-exact decode/verify).
+std::vector<std::pair<std::string, std::string>> nv_auto_opt_env(
+    int min_major, int min_minor, bool same_arch, bool defaults026,
+    uint64_t main_vram_bytes = 0, int main_sms = 0, int main_smem_optin = 0,
+    bool main_integrated = false, int cudart_version = 0);
+std::vector<std::string> apply_nv_auto_opt(
+    int min_major, int min_minor, bool same_arch,
+    uint64_t main_vram_bytes = 0, int main_sms = 0, int main_smem_optin = 0,
+    bool main_integrated = false, int cudart_version = 0);
 /// Whether the engine's main card takes the #8211 (0.1.76) sm_120 additions of the table (STRATA_GRAPH_PRIO, STRATA_LFUSE_PAIR=0, the three STRATA_BATCH_*
 /// switches, STRATA_DF_PLE): strata/core/nv8211.hpp decides per card (the measured desktop SKUs, STRATA_NV8211 / STRATA_SM120_5070 / STRATA_SM120_UNMEASURED).
 /// The engine sets it before apply_nv_defaults (0 no, 1 yes); -1 (not set, the table tests) reads as yes.

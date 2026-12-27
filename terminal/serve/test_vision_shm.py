@@ -153,17 +153,24 @@ class ProtocolPipe:
 
 class VisionShmEnvContract(unittest.TestCase):
     def test_env_flag_precedence_and_defaults(self):
-        self.assertFalse(server.vision_shm_enabled({}))
-        self.assertFalse(server.Vision._shm_enabled({}))
-        self.assertTrue(server.vision_shm_enabled({"STRATA_VISION_FAST": "1"}))
-        self.assertTrue(server.vision_shm_enabled({"STRATA_VISION_SHM": "1"}))
+        # Default ON on Linux, OFF on non-Linux when unset
+        self.assertTrue(server.vision_shm_enabled({}, platform="linux"))
+        self.assertFalse(server.vision_shm_enabled({}, platform="darwin"))
+        self.assertFalse(server.vision_shm_enabled({}, platform="win32"))
+        # Kill switches disable Linux auto default
+        self.assertFalse(server.vision_shm_enabled({"STRATA_AUTO_OPT": "0"}, platform="linux"))
+        self.assertFalse(server.vision_shm_enabled({"STRATA_DEFAULTS": "026"}, platform="linux"))
+        self.assertFalse(server.vision_shm_enabled({"STRATA_VISION_FAST": "0"}, platform="linux"))
+        # Explicit opt-in works on any platform
+        self.assertTrue(server.vision_shm_enabled({"STRATA_VISION_FAST": "1"}, platform="darwin"))
+        self.assertTrue(server.vision_shm_enabled({"STRATA_VISION_SHM": "1"}, platform="darwin"))
         # Explicit STRATA_VISION_SHM overrides STRATA_VISION_FAST in both directions.
-        self.assertFalse(server.vision_shm_enabled({"STRATA_VISION_FAST": "1", "STRATA_VISION_SHM": "0"}))
-        self.assertFalse(server.vision_shm_enabled({"STRATA_VISION_FAST": "1", "STRATA_VISION_SHM": "false"}))
-        self.assertTrue(server.vision_shm_enabled({"STRATA_VISION_FAST": "0", "STRATA_VISION_SHM": "1"}))
+        self.assertFalse(server.vision_shm_enabled({"STRATA_VISION_FAST": "1", "STRATA_VISION_SHM": "0"}, platform="linux"))
+        self.assertFalse(server.vision_shm_enabled({"STRATA_VISION_FAST": "1", "STRATA_VISION_SHM": "false"}, platform="linux"))
+        self.assertTrue(server.vision_shm_enabled({"STRATA_VISION_FAST": "0", "STRATA_VISION_SHM": "1"}, platform="linux"))
         # Blank STRATA_VISION_SHM is treated as unset and falls back to STRATA_VISION_FAST.
-        self.assertTrue(server.vision_shm_enabled({"STRATA_VISION_FAST": "1", "STRATA_VISION_SHM": "   "}))
-        self.assertFalse(server.vision_shm_enabled({"STRATA_VISION_FAST": "0", "STRATA_VISION_SHM": ""}))
+        self.assertTrue(server.vision_shm_enabled({"STRATA_VISION_FAST": "1", "STRATA_VISION_SHM": "   "}, platform="darwin"))
+        self.assertFalse(server.vision_shm_enabled({"STRATA_VISION_FAST": "0", "STRATA_VISION_SHM": ""}, platform="linux"))
 
     def test_cache_max_env_parsing_and_init_wiring(self):
         self.assertEqual(server.Vision.cache_limit_from_env({}), 128)

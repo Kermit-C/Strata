@@ -374,6 +374,57 @@ int main() {
     CHECK(nv_chunk_ceiling_for_vram(nullptr, false, 24ull << 30) == 32768);
     CHECK(nv_chunk_ceiling_for_vram(nullptr, false, 0) == 32768);
     CHECK(nv_chunk_ceiling_for_vram(nullptr, true, 24ull << 30) == 0);
+    // nv_auto_opt_env + apply_nv_auto_opt (before the STRATA_DEFAULTS=026 static-cache test below)
+    {
+        unset("STRATA_AUTO_OPT");
+        unset("STRATA_DEFAULTS");
+        const int kSmem99k = 101376;
+        // RTX 5090 (sm_120, 32 GiB, 170 SM, CUDA 13.2): MXFP8 dense + MoE + KQP + universal 7
+        const auto s5090 = nv_auto_opt_env(12, 0, true, false, 32ull << 30, 170, kSmem99k, false, 13020);
+        CHECK(find(s5090, "STRATA_PF_MXFP8") && *find(s5090, "STRATA_PF_MXFP8") == "1");
+        CHECK(find(s5090, "STRATA_PF_MXFP8_MOE") && *find(s5090, "STRATA_PF_MXFP8_MOE") == "1");
+        CHECK(!find(s5090, "STRATA_PF_DENSE_MODE"));
+        CHECK(find(s5090, "STRATA_KQP_CUDA") && *find(s5090, "STRATA_KQP_CUDA") == "1");
+        CHECK(find(s5090, "STRATA_MMQ_TIER_SORT") && find(s5090, "STRATA_REFILL_ASYNC") && find(s5090, "STRATA_VISION_SHM"));
+        // RTX 5060 Ti / 5080 16 GiB (sm_120, 16 GiB, CUDA 13.2): MXFP8 MoE + native_i8 dense (preserves expert VRAM) + KQP
+        const auto s5080 = nv_auto_opt_env(12, 0, true, false, 16ull << 30, 84, kSmem99k, false, 13020);
+        CHECK(!find(s5080, "STRATA_PF_MXFP8"));
+        CHECK(find(s5080, "STRATA_PF_MXFP8_MOE") && *find(s5080, "STRATA_PF_MXFP8_MOE") == "1");
+        CHECK(find(s5080, "STRATA_PF_DENSE_MODE") && *find(s5080, "STRATA_PF_DENSE_MODE") == "native_i8");
+        CHECK(find(s5080, "STRATA_KQP_CUDA"));
+        // sm_120 on CUDA 12.8: falls back to native_i8 dense, no MXFP8
+        const auto s5090_cu12 = nv_auto_opt_env(12, 0, true, false, 32ull << 30, 170, kSmem99k, false, 12080);
+        CHECK(!find(s5090_cu12, "STRATA_PF_MXFP8") && !find(s5090_cu12, "STRATA_PF_MXFP8_MOE"));
+        CHECK(find(s5090_cu12, "STRATA_PF_DENSE_MODE") && *find(s5090_cu12, "STRATA_PF_DENSE_MODE") == "native_i8");
+        // RTX 4090 / 4060 Ti 16G (sm_89, >=28 SM): native_i8 + KQP + universal 7
+        const auto s4060ti = nv_auto_opt_env(8, 9, true, false, 16ull << 30, 34, kSmem99k, false, 12060);
+        CHECK(find(s4060ti, "STRATA_PF_DENSE_MODE") && *find(s4060ti, "STRATA_PF_DENSE_MODE") == "native_i8");
+        CHECK(find(s4060ti, "STRATA_KQP_CUDA") && *find(s4060ti, "STRATA_KQP_CUDA") == "1");
+        // RTX 4060 (sm_89, 24 SM < 28): native_i8 + universal 7, NO KQP_CUDA
+        const auto s4060 = nv_auto_opt_env(8, 9, true, false, 8ull << 30, 24, kSmem99k, false, 12060);
+        CHECK(find(s4060, "STRATA_PF_DENSE_MODE") && !find(s4060, "STRATA_KQP_CUDA"));
+        // A100 (sm_80) & H100 (sm_90): native_i8 + universal 7, NO KQP_CUDA
+        const auto sa100 = nv_auto_opt_env(8, 0, true, false, 80ull << 30, 108, kSmem99k, false, 12080);
+        const auto sh100 = nv_auto_opt_env(9, 0, true, false, 80ull << 30, 132, kSmem99k, false, 12080);
+        CHECK(find(sa100, "STRATA_PF_DENSE_MODE") && !find(sa100, "STRATA_KQP_CUDA"));
+        CHECK(find(sh100, "STRATA_PF_DENSE_MODE") && !find(sh100, "STRATA_KQP_CUDA"));
+        // Turing (sm_75) & mixed-arch multi-GPU: universal 7 only
+        const auto s2080 = nv_auto_opt_env(7, 5, true, false, 8ull << 30, 46, 65536, false, 12080);
+        const auto smixed = nv_auto_opt_env(8, 6, false, false, 24ull << 30, 82, kSmem99k, false, 12080);
+        CHECK(s2080.size() == 7 && !find(s2080, "STRATA_PF_DENSE_MODE") && !find(s2080, "STRATA_KQP_CUDA"));
+        CHECK(smixed.size() == 7 && !find(smixed, "STRATA_PF_DENSE_MODE") && !find(smixed, "STRATA_KQP_CUDA"));
+        // Off switches: STRATA_AUTO_OPT=0 and STRATA_DEFAULTS=026
+        CHECK(nv_auto_opt_env(8, 9, true, true, 24ull << 30, 128, kSmem99k, false, 12080).empty());
+        put("STRATA_AUTO_OPT", "0");
+        CHECK(nv_auto_opt_env(8, 9, true, false, 24ull << 30, 128, kSmem99k, false, 12080).empty());
+        unset("STRATA_AUTO_OPT");
+        // User override preserved in apply_nv_auto_opt (pure check without touching qwen_defaults_026 static cache)
+        // Call nv_auto_opt_env with defaults026=false directly to keep qwen_defaults_026() uncached for line below.
+        put("STRATA_SM89_PERF", "0");
+        const auto s89_off = nv_auto_opt_env(8, 9, true, false, 24ull << 30, 128, kSmem99k, false, 12080);
+        CHECK(s89_off.size() == 7 && !find(s89_off, "STRATA_PF_DENSE_MODE") && !find(s89_off, "STRATA_KQP_CUDA"));
+        unset("STRATA_SM89_PERF");
+    }
     // the one-argument form reads STRATA_DEFAULTS
     put("STRATA_DEFAULTS", "026");
     CHECK(nv_default_env(12, 1).empty());

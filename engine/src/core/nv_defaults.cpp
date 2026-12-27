@@ -3,6 +3,7 @@
 
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/kqp_cuda.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/core/q4_opt.hpp"
 #ifdef STRATA_RTX30_CUDA
@@ -20,6 +21,26 @@ namespace {
 bool off(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] == '0';
+}
+
+bool env_explicitly_off(const char* name) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return false;
+    return v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N' ||
+           (v[0] == 'o' && v[1] == 'f') || (v[0] == 'O' && v[1] == 'F');
+}
+
+const char* sm_perf_env_name(int mj, int mn) {
+    if (mj == 8 && mn == 0) return "STRATA_SM80_PERF";
+    if (mj == 8 && mn == 6) return "STRATA_SM86_PERF";
+    if (mj == 8 && mn == 9) return "STRATA_SM89_PERF";
+    if (mj == 9 && mn == 0) return "STRATA_SM90_PERF";
+    if (mj == 10 && (mn == 0 || mn == 3)) return "STRATA_SM100_PERF";
+    if (mj == 12 && mn == 0) return "STRATA_SM120_PERF";
+    if (mj == 12 && mn == 1) return "STRATA_SM121_PERF";
+    if (mj == 7 && (mn == 0 || mn == 2)) return "STRATA_SM70_PERF";
+    if (mj == 6 && mn == 0) return "STRATA_SM60_PERF";
+    return nullptr;
 }
 
 constexpr bool is_hip_build() {
@@ -403,6 +424,83 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
                      arch_label, set.size(), sm100 || sm121 || fetch_set ? "" : "exact ",
                      perf_env, has_026 ? ", as does STRATA_DEFAULTS=026" : "",
                      fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off" : "");
+        for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
+        std::fprintf(stderr, "\n");
+    }
+    return set;
+}
+
+std::vector<std::pair<std::string, std::string>> nv_auto_opt_env(
+    int min_major, int min_minor, bool same_arch, bool defaults026,
+    uint64_t main_vram_bytes, int main_sms, int main_smem_optin,
+    bool main_integrated, int cudart_version) {
+    std::vector<std::pair<std::string, std::string>> t;
+    if (defaults026 || env_explicitly_off("STRATA_AUTO_OPT")) return t;
+    const int cc = strata::cc_of(min_major, min_minor);
+    const int mj = cc / 10, mn = cc % 10;
+    if (mj < 6) return t;
+
+    // 1. Universal CUDA optimizations (safe across all compute capabilities and mixed-arch multi-GPU).
+    t.push_back({"STRATA_PLE_MT", "1"});
+    t.push_back({"STRATA_PARK_FAST_SYNC", "1"});
+    t.push_back({"STRATA_KV_GROW_FREE_FIRST", "1"});
+    t.push_back({"STRATA_MMQ_TIER_SORT", "1"});
+    t.push_back({"STRATA_REFILL_ASYNC", "1"});
+    t.push_back({"STRATA_SOLO_MERGE_FIRST", "1"});
+    t.push_back({"STRATA_VISION_SHM", "1"});
+
+    if (!same_arch) return t;
+    if (const char* penv = sm_perf_env_name(mj, mn); penv != nullptr && off(penv)) return t;
+
+    // 2. SM-specific dense & MoE prefill acceleration (sm_80+).
+    constexpr uint64_t kMxfp8DenseMinVram = 20ull << 30;  // keep 12-16 GiB sm_120 cards on transient native_i8 scratch
+    if (mj == 12 && mn == 0 && cudart_version >= 13000) {
+        t.push_back({"STRATA_PF_MXFP8_MOE", "1"});
+        if (main_vram_bytes > kMxfp8DenseMinVram) {
+            t.push_back({"STRATA_PF_MXFP8", "1"});
+        } else {
+            t.push_back({"STRATA_PF_DENSE_MODE", "native_i8"});
+        }
+    } else if (mj >= 8) {
+        t.push_back({"STRATA_PF_DENSE_MODE", "native_i8"});
+    }
+
+    // 3. 0-ULP bit-exact CUDA decode/verify acceleration on validated discrete sm_86 / sm_89 / sm_120 cards.
+    if (!main_integrated &&
+        kqp_cuda_card_props_ok(mj, mn, 0, main_vram_bytes, main_sms, main_smem_optin)) {
+        t.push_back({"STRATA_KQP_CUDA", "1"});
+    }
+
+    return t;
+}
+
+std::vector<std::string> apply_nv_auto_opt(
+    int min_major, int min_minor, bool same_arch,
+    uint64_t main_vram_bytes, int main_sms, int main_smem_optin,
+    bool main_integrated, int cudart_version) {
+    const int cc = strata::cc_of(min_major, min_minor);
+    const int mj = cc / 10, mn = cc % 10;
+    const bool user_dense = std::getenv("STRATA_PF_DENSE_MODE") != nullptr;
+    const bool user_mxfp8 = std::getenv("STRATA_PF_MXFP8") != nullptr && !env_explicitly_off("STRATA_PF_MXFP8");
+    std::vector<std::string> set;
+    for (const auto& kv : nv_auto_opt_env(min_major, min_minor, same_arch, strata::qwen_defaults_026(),
+                                          main_vram_bytes, main_sms, main_smem_optin,
+                                          main_integrated, cudart_version)) {
+        if (std::getenv(kv.first.c_str()) != nullptr) continue;   // user's explicit setting always wins
+        if (kv.first == "STRATA_PF_MXFP8" && user_dense) continue;
+        if (kv.first == "STRATA_PF_DENSE_MODE" && user_mxfp8) continue;
+#if defined(_WIN32)
+        _putenv_s(kv.first.c_str(), kv.second.c_str());
+#else
+        setenv(kv.first.c_str(), kv.second.c_str(), 0);
+#endif
+        set.push_back(kv.first);
+    }
+    if (!set.empty()) {
+        std::fprintf(stderr, "strata: auto-opt (sm_%d%d%s, %.1f GiB): %zu switches on by default "
+                             "(STRATA_AUTO_OPT=0 or STRATA_DEFAULTS=026 disables; explicit env vars win): ",
+                     mj, mn, same_arch ? "" : " mixed",
+                     static_cast<double>(main_vram_bytes) / static_cast<double>(1ull << 30), set.size());
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
         std::fprintf(stderr, "\n");
     }

@@ -19,15 +19,23 @@
 
 namespace strata_vit {
 
-// Opt-in feature flag helper: explicit env var wins; else STRATA_VISION_FAST=1 enables `fast_default`; else false (byte-identical default).
-inline bool vit_env_flag(const char* name, bool fast_default) {
+// Feature flag helper:
+//   1. Explicit env var `name` always wins (0 -> off, non-zero -> on).
+//   2. Explicit STRATA_VISION_FAST wins (0 -> off, non-zero -> `fast_default`).
+//   3. STRATA_AUTO_OPT=0 or STRATA_DEFAULTS=026 disables auto defaults (returns false).
+//   4. Otherwise returns `auto_default` (caller sets per-SM CUDA default, false on other backends).
+inline bool vit_env_flag(const char* name, bool fast_default, bool auto_default = false) {
     if (name) {
         const char* val = std::getenv(name);
         if (val && val[0] != '\0') return std::atoi(val) != 0;
     }
     const char* fast = std::getenv("STRATA_VISION_FAST");
-    if (fast && fast[0] != '\0' && std::atoi(fast) != 0) return fast_default;
-    return false;
+    if (fast && fast[0] != '\0') return std::atoi(fast) != 0 ? fast_default : false;
+    if (const char* ao = std::getenv("STRATA_AUTO_OPT"); ao && ao[0] != '\0' && (ao[0] == '0' || ao[0] == 'f' || ao[0] == 'F' || ao[0] == 'n' || ao[0] == 'N'))
+        return false;
+    if (const char* d026 = std::getenv("STRATA_DEFAULTS"); d026 && d026[0] == '0' && d026[1] == '2' && d026[2] == '6' && d026[3] == '\0')
+        return false;
+    return auto_default;
 }
 
 struct VitGpuImpl;
