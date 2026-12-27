@@ -176,15 +176,18 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y,
                                int64_t T, void* stream);
 
-// ---- ReSink seam regeneration & lightweight QSA 4-token block eviction (opt-in via strata_evict)
+// ---- ReSink seam regeneration & lightweight QSA 4-token block eviction (opt-in via STRATA_RESINK_EVICT=1)
 void gdn_resink_conv_pos0(const float* qkv, const float* conv_w, float* h, float eps, void* stream);
-void gdn_resink_prep_pos0(const float* h, float* gate, float* beta, const float* z, const float* gamma, float eps,
+void gdn_resink_prep_pos0(strata::core::SessionState& ss, const float* h, float* gate, float* beta, const float* z,
+                          const float* gamma, float eps, void* stream);
+void gdn_resink_apply_pos0(strata::core::SessionState& ss, uint16_t* y16, bool out_bf16, void* stream);
+void qsa_resink_save_v0(strata::core::SessionState& ss, const float* v0_row, void* stream);
+void qsa_resink_apply_v0_out16(strata::core::SessionState& ss, const float* q_full, uint16_t* out16, bool out_bf16,
+                               void* stream);
+void qsa_pin_resink_block(strata::core::SessionState& ss, int64_t qsa_slot, float* idx_pooled, int64_t sink_block,
                           void* stream);
-void gdn_resink_apply_pos0(uint16_t* y16, bool out_bf16, void* stream);
-void qsa_resink_save_v0(const float* v0_row, void* stream);
-void qsa_resink_apply_v0_out16(const float* q_full, uint16_t* out16, bool out_bf16, void* stream);
-void qsa_pin_resink_block(int64_t qsa_layer, float* idx_pooled, int64_t sink_block, void* stream);
-void qsa_cache_last_queries(int64_t qsa_layer, const float* q_idx, int64_t T, void* stream);
+void qsa_cache_last_queries(strata::core::SessionState& ss, int64_t qsa_slot, const float* q_idx, int64_t T,
+                            void* stream);
 
 namespace resink_evict_api {
 struct EvictStats {

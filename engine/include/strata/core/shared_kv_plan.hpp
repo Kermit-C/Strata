@@ -212,6 +212,86 @@ struct SharedKvPageCore {
         return res;
     }
 
+    /// Atomic prepare_restore: allocates physical pages for [0, ceil(upto_cells / page_size)), skipping
+    /// pages marked evicted in `evicted_mask` (leaving them at `kSharedKvEvictedPage`) so park/restore preserves VRAM savings.
+    SharedKvPrepareResult prepare_restore(int32_t* host_pt, int64_t max_pages, int64_t& active_pages,
+                                          int64_t upto_cells, const std::vector<uint8_t>& evicted_mask,
+                                          std::string& err) {
+        if (evicted_mask.empty()) {
+            return prepare_write(host_pt, max_pages, active_pages, 0, upto_cells, err);
+        }
+        SharedKvPrepareResult res{};
+        res.dirty_lo = max_pages;
+        res.dirty_hi = -1;
+        if (upto_cells <= 0) {
+            res.ok = true;
+            return res;
+        }
+        if (host_pt == nullptr) {
+            err = "shared_kv_pool: null page_table in prepare_restore";
+            return res;
+        }
+        const int64_t n_pages = (upto_cells + page_size - 1) / page_size;
+        if (n_pages > max_pages) {
+            err = "shared_kv_pool: logical page out of range";
+            return res;
+        }
+        auto is_evicted = [&](int64_t p) -> bool {
+            return (size_t) p < evicted_mask.size() && evicted_mask[(size_t) p] != 0u;
+        };
+        int64_t need_alloc = 0;
+        for (int64_t p = 0; p < n_pages; ++p) {
+            if (is_evicted(p)) continue;
+            const int32_t phys = host_pt[p];
+            if (phys < 0 || refcount[(size_t) phys] != 1u) ++need_alloc;
+        }
+        if ((int64_t) free_list.size() < need_alloc) {
+            err = "shared_kv_pool: out of physical pages (" + std::to_string(used_pages) + "/" +
+                  std::to_string(total_pages) + " used, need " + std::to_string(need_alloc) +
+                  "; increase STRATA_SHARED_KV_CELLS)";
+            return res;
+        }
+        for (int64_t p = 0; p < n_pages; ++p) {
+            if (is_evicted(p)) {
+                const int32_t old_phys = host_pt[p];
+                if (old_phys >= 0 && (size_t) old_phys < refcount.size() && refcount[(size_t) old_phys] > 0) {
+                    --refcount[(size_t) old_phys];
+                    if (refcount[(size_t) old_phys] == 0) {
+                        free_list.push_back(old_phys);
+                        --used_pages;
+                        ++free_ops;
+                    }
+                }
+                host_pt[p] = kSharedKvEvictedPage;
+                if (p < res.dirty_lo) res.dirty_lo = p;
+                if (p > res.dirty_hi) res.dirty_hi = p;
+                continue;
+            }
+            const int32_t old_phys = host_pt[p];
+            if (old_phys >= 0 && refcount[(size_t) old_phys] == 1u) continue;
+            const int32_t new_phys = free_list.back();
+            free_list.pop_back();
+            refcount[(size_t) new_phys] = 1u;
+            ++used_pages;
+            if (used_pages > peak_used_pages) peak_used_pages = used_pages;
+            ++alloc_ops;
+            if (old_phys >= 0 && (size_t) old_phys < refcount.size() && refcount[(size_t) old_phys] > 0) {
+                --refcount[(size_t) old_phys];
+                if (refcount[(size_t) old_phys] == 0) {
+                    free_list.push_back(old_phys);
+                    --used_pages;
+                    ++free_ops;
+                }
+            }
+            host_pt[p] = new_phys;
+            if (p < res.dirty_lo) res.dirty_lo = p;
+            if (p > res.dirty_hi) res.dirty_hi = p;
+        }
+        if (n_pages > active_pages) active_pages = n_pages;
+        res.ok = true;
+        return res;
+    }
+
     bool share_prefix(const int32_t* from_pt, int64_t from_max, int32_t* to_pt, int64_t to_max,
                       int64_t& to_active, int64_t upto_cells, int64_t& n_pages_out, std::string& err) {
         n_pages_out = upto_cells > 0 ? (upto_cells + page_size - 1) / page_size : 0;

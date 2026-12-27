@@ -156,6 +156,10 @@ int64_t shared_kv_exclusive_pages(const SessionState& s);
 bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens, void* stream, std::string& err);
 bool shared_kv_prepare_write(SessionState& s, int64_t pos0, int64_t n_tokens, void* stream, std::string& err);
 
+/// Allocate physical pages for restore up to `upto_cells`, keeping pages marked in `evicted_mask` at kSharedKvEvictedPage.
+bool shared_kv_prepare_restore(SharedKvBinding& b, int64_t upto_cells, const std::vector<uint8_t>& evicted_mask,
+                               void* stream, std::string& err);
+
 /// Zero-copy CoW prefix sharing: `to` shares physical pages [0, ceil(upto_cells / page_size)) of `from` (refcount++).
 bool shared_kv_share_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t upto_cells, void* stream,
                             std::string& err);

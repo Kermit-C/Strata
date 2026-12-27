@@ -104,6 +104,22 @@ struct SessionState {
     PleRun ple;
     /// S10 Shared Paged KV Pool (#9057): binding shared across all QSA layers of this session.
     std::shared_ptr<SharedKvBinding> shared_kv;
+    /// Per-session, per-device GPU scratch for opt-in ReSink & Zone-B KV eviction (null when unused; freed via custom deleter).
+    struct ResinkEvictState {
+        int device = -1;
+        int64_t n_slots = 0;
+        int64_t* pinned_sink_blk_dev = nullptr;   // (n_slots,) int64, -1 = none
+        float* saved_sink_val0_dev = nullptr;     // (n_slots,) float
+        float* last_q_idx_dev = nullptr;          // (n_slots * 512,) float
+        uint16_t* gdn_y0_dev = nullptr;           // (HV * S,) uint16
+        float* qsa_v0_dev = nullptr;              // (n_head_kv * head_dim,) float
+        int32_t* evict_blks_dev = nullptr;        // persistent scratch for sentinel writes
+        size_t evict_blks_cap = 0;
+        int64_t* live_count_dev = nullptr;        // (1,) int64 live-block count outside Zone B
+        std::vector<int32_t> host_evict_blks;     // kept alive for async H2D
+        bool last_q_idx_valid = false;
+    };
+    std::shared_ptr<ResinkEvictState> resink_evict;
     bool borrowed_scratch = false;
 };
 

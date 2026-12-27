@@ -310,8 +310,12 @@ int64_t shared_kv_evict_pages(SessionState& s, const std::vector<int32_t>& logic
     if (hi >= lo) {
         const ScopedDevice on(a.device);
         const size_t n_up = (size_t) (hi - lo + 1);
-        (void) cudaMemcpyAsync(b.dev_page_table + lo, b.host_page_table + lo, n_up * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream));
+        const cudaError_t ce = cudaMemcpyAsync(b.dev_page_table + lo, b.host_page_table + lo,
+                                               n_up * sizeof(int32_t), cudaMemcpyHostToDevice,
+                                               static_cast<cudaStream_t>(stream));
+        if (ce != cudaSuccess) {
+            std::fprintf(stderr, "shared_kv_pool: evict_pages page_table H2D failed: %s\n", cudaGetErrorString(ce));
+        }
     }
     return freed;
 }
@@ -382,6 +386,31 @@ bool shared_kv_prepare_write(SessionState& s, int64_t pos0, int64_t n_tokens, vo
     return shared_kv_prepare_write(*s.shared_kv, pos0, n_tokens, stream, err);
 }
 
+bool shared_kv_prepare_restore(SharedKvBinding& b, int64_t upto_cells, const std::vector<uint8_t>& evicted_mask,
+                               void* stream, std::string& err) {
+    if (upto_cells <= 0 || !b.arena) return true;
+    if (evicted_mask.empty()) return shared_kv_prepare_write(b, 0, upto_cells, stream, err);
+    SharedKvArena& a = *b.arena;
+    SharedKvPrepareResult res;
+    {
+        std::lock_guard<std::mutex> lk(a.mu);
+        res = a.core.prepare_restore(b.host_page_table, b.max_pages, b.active_pages, upto_cells, evicted_mask, err);
+    }
+    if (!res.ok) return false;
+    if (res.dirty_hi < res.dirty_lo) return true;
+
+    const ScopedDevice on(a.device);
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const size_t n_upload = (size_t) (res.dirty_hi - res.dirty_lo + 1);
+    const cudaError_t ce = cudaMemcpyAsync(b.dev_page_table + res.dirty_lo, b.host_page_table + res.dirty_lo,
+                                           n_upload * sizeof(int32_t), cudaMemcpyHostToDevice, cs);
+    if (ce != cudaSuccess) {
+        err = std::string("shared_kv_pool: prepare_restore page_table H2D failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
 bool shared_kv_share_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t upto_cells, void* stream,
                             std::string& err) {
     if (!from.arena || !to.arena || from.arena != to.arena) {
@@ -419,13 +448,14 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
     if (&from == &to) return true;
     SharedKvArena& a = *from.arena;
     std::vector<int32_t> src_pages, dst_pages;
+    int64_t upload_pages = 0;
     {
         std::lock_guard<std::mutex> lk(a.mu);
         if (!a.core.clone_prefix(from.host_page_table, from.max_pages, to.host_page_table, to.max_pages,
                                  to.active_pages, upto_cells, src_pages, dst_pages, err))
             return false;
+        upload_pages = to.active_pages;
     }
-    const int64_t n_pages = (int64_t) src_pages.size();
     std::vector<SharedKvCopyRun> runs;
     shared_kv_coalesce_copy_runs(src_pages, dst_pages, runs);
 
@@ -446,9 +476,9 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
             }
         }
     }
-    if (n_pages > 0) {
+    if (upload_pages > 0) {
         const cudaError_t ce = cudaMemcpyAsync(to.dev_page_table, to.host_page_table,
-                                               (size_t) n_pages * sizeof(int32_t), cudaMemcpyHostToDevice, cs);
+                                               (size_t) upload_pages * sizeof(int32_t), cudaMemcpyHostToDevice, cs);
         if (ce != cudaSuccess) {
             err = std::string("shared_kv_pool: clone_prefix page_table upload failed: ") + cudaGetErrorString(ce);
             return false;

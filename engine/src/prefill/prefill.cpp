@@ -6214,11 +6214,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }();
                     bool qkvz_cat_done = false;
                     bool qkv_is_bf16 = false, z_is_bf16 = false;
+#if !defined(STRATA_GPU_METAL)
+                    const bool resink_here = !kva_state_only && p0 == strata::kernels::resink_pos0_at() && T >= 1;
+#else
+                    const bool resink_here = false;
+#endif
 #if defined(STRATA_USE_HIP)
                     static const bool r97_gdn_bf16out = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GDN_BF16OUT", false) &&
                         strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GDN", true) &&
                         std::getenv("STRATA_GDN_CHUNKED") == nullptr && std::getenv("STRATA_GDN_FUSE") == nullptr;
-                    if (r97_gdn_bf16out && strata::core::r9700_pf_fast() && !m.f16_io && m.mixed_bf && !kva_state_only &&
+                    if (!resink_here && r97_gdn_bf16out && strata::core::r9700_pf_fast() && !m.f16_io && m.mixed_bf && !kva_state_only &&
                         T >= 256 && (C % 512) == 0 &&
 #ifdef STRATA_WITH_LOOP
                         !loop_on &&
@@ -6234,7 +6239,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     static const bool r97_fuse_qkvz = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_FUSE_QKVZ", false) &&
                         strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GDN", true) &&
                         std::getenv("STRATA_GDN_CHUNKED") == nullptr && std::getenv("STRATA_GDN_FUSE") == nullptr;
-                    if (!qkv_is_bf16 && r97_fuse_qkvz && strata::core::r9700_pf_fast() && !m.f16_io && m.mixed_bf && !kva_state_only && T >= 64 &&
+                    if (!resink_here && !qkv_is_bf16 && r97_fuse_qkvz && strata::core::r9700_pf_fast() && !m.f16_io && m.mixed_bf && !kva_state_only && T >= 64 &&
 #ifdef STRATA_WITH_LOOP
                         !loop_on &&
 #endif
@@ -6291,29 +6296,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     bool* const gdn_y_bf16_ptr = (ld_y == 0) ? &gdn_y_bf16 : nullptr;
 #endif
-                    if (!kva_state_only)
+                    if (!kva_state_only && !resink_here)
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta,
                                                               qkvz_cat_done ? (m.qkv + C) : m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y, gdn_y_bf16_ptr,
                                                               qkvz_cat_done ? (C + ZV) : 0, qkvz_cat_done ? (C + ZV) : 0, qkv_is_bf16, z_is_bf16);
 #endif
-                    const bool resink_here = !kva_state_only && p0 == strata::kernels::resink_pos0_at() && T >= 1;
                     if (!resink_here && !fused_gdn) {
                         gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
-                    } else if (resink_here) {
-                        fused_gdn = false;
+                    }
+#if !defined(STRATA_GPU_METAL)
+                    else if (resink_here) {
                         gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
                         gdn_resink_conv_pos0(m.qkv, (const float*) wc->data, m.hbuf, EPS, m.cs);
                     }
+#endif
                     pt.mark(kPfGdnRec, cs);
                     if (fused_gdn) {
-                    } else if (resink_here) {
-                        const float* z_ptr = qkvz_cat_done ? (m.qkv + C) : m.z;
-                        gdn_resink_prep_pos0(m.hbuf, m.gate, m.beta, z_ptr, (const float*) wnm->data, EPS, m.cs);
-                        gdn_recurrence(state, m.hbuf, m.gate, m.beta, z_ptr, (const float*) wnm->data, EPS, m.y, m.y_h,
+                    }
+#if !defined(STRATA_GPU_METAL)
+                    else if (resink_here) {
+                        gdn_resink_prep_pos0(ss, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.cs);
+                        gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h,
                                        T, m.cs, ld_y);
-                        gdn_resink_apply_pos0(m.y_h, gdn_y_bf16, m.cs);
-                    } else if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
+                        gdn_resink_apply_pos0(ss, m.y_h, gdn_y_bf16, m.cs);
+                    }
+#endif
+                    else if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
                         gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, m.cs);
                     else
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
@@ -6426,10 +6435,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
                     const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
+#if !defined(STRATA_GPU_METAL)
+#ifdef STRATA_WITH_LOOP
+                    const int64_t qsa_local = qi - ss.qsa_ord0;
+#else
+                    const int64_t qsa_local = qsa_index - ss.qsa_ord0;
+#endif
                     const bool resink_qsa_here = !kva_state_only && p0 == strata::kernels::resink_pos0_at() && T >= 1;
                     if (resink_qsa_here) {
-                        qsa_resink_save_v0(kv_cat_done ? (m.Kc + kKvW) : m.Vc, m.cs);
+                        qsa_resink_save_v0(ss, kv_cat_done ? (m.Kc + kKvW) : m.Vc, m.cs);
                     }
+#endif
                     if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                         // streamed: each half writes its part of the host copy and of the staging pool
                         strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
@@ -6495,9 +6511,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                        (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                                        strata::kernels::rope_scaling(), m.cs);
                         }
+#if !defined(STRATA_GPU_METAL)
                         if (!kva_state_only && p0 == strata::kernels::resink_pos0_at() && ((p0 / 4 + 1) * 4 <= p0 + T)) {
-                            qsa_pin_resink_block(qsa_index, st.idx_pooled, p0 / 4, m.cs);
+                            qsa_pin_resink_block(ss, qsa_local, st.idx_pooled, p0 / 4, m.cs);
                         }
+#endif
                     } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                     // KVA: the KV pages and the indexer's keys/pool are complete for this chunk.  Nothing that
                     // reads them (query side, selection, attention, output projection, the MoE half) has a
@@ -6553,7 +6571,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         bool lsa_done = false;
 #if defined(STRATA_USE_HIP)
                         const bool r97_ex_lsa = strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_LSA", false);
-                        if (!tp_call && !old_sel && (strata::kernels::qsa_lsa_scan_enabled() || r97_ex_lsa) && active >= (r97_ex_lsa ? (2048 + 3) / 4 : strata::kernels::qsa_lsa_min_blocks())) {
+                        if (!tp_call && !old_sel && !strata::kernels::qsa_sentinels_active() &&
+                            (strata::kernels::qsa_lsa_scan_enabled() || r97_ex_lsa) &&
+                            active >= (r97_ex_lsa ? (2048 + 3) / 4 : strata::kernels::qsa_lsa_min_blocks())) {
                             const int64_t prep_blk = lsa_pooled_ready ? -1 : layer_active_max;
                             lsa_done = strata::kernels::qsa_block_select_lsa(
                                 st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb, m.max_blocks, m.cap, s,
@@ -6617,9 +6637,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
 #endif
                     }
-                    if (strata::kernels::qsa_sentinels_active()) {
-                        qsa_cache_last_queries(qsa_index, m.q_idx, T, m.cs);
+#if !defined(STRATA_GPU_METAL)
+                    if (strata::kernels::qsa_sentinels_active() && ss.layer_lo == 0 && ss.layer_hi == g.n_layers) {
+                        qsa_cache_last_queries(ss, qsa_local, m.q_idx, T, m.cs);
                     }
+#endif
                     // STRATA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
                     // Per tile of 16 queries: the union of their selected cells against the sum of their widths.
                     if (static const bool ovl = std::getenv("STRATA_SEL_OVERLAP") != nullptr; ovl && qsa_index == 0) {
@@ -6775,9 +6797,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                     pt.mark(kPfQsa, cs);
                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
+#if !defined(STRATA_GPU_METAL)
                     if (resink_qsa_here) {
-                        qsa_resink_apply_v0_out16(m.Qf, m.attn_h, qsa_o_bf16, m.cs);
+                        qsa_resink_apply_v0_out16(ss, m.Qf, m.attn_h, qsa_o_bf16, m.cs);
                     }
+#endif
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a, qsa_o_bf16 ? m.attn_h : nullptr)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
@@ -11519,25 +11543,35 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
                         bool fused_gdn = false;
                         bool gdn_y_bf16 = false;
-#if defined(STRATA_USE_HIP)
-                        fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0, &gdn_y_bf16);
-#endif
+#if !defined(STRATA_GPU_METAL)
                         const bool resink_here_lm = p0 == strata::kernels::resink_pos0_at() && T >= 1;
+#else
+                        const bool resink_here_lm = false;
+#endif
+#if defined(STRATA_USE_HIP)
+                        if (!resink_here_lm)
+                            fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
+                                                                  (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0, &gdn_y_bf16);
+#endif
                         if (!resink_here_lm && !fused_gdn) {
                             gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
-                        } else if (resink_here_lm) {
-                            fused_gdn = false;
+                        }
+#if !defined(STRATA_GPU_METAL)
+                        else if (resink_here_lm) {
                             gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
                             gdn_resink_conv_pos0(m.qkv, (const float*) wc->data, m.hbuf, EPS, cs);
                         }
+#endif
                         pt.mark(kPfGdnRec, cs);
+#if !defined(STRATA_GPU_METAL)
                         if (resink_here_lm) {
-                            gdn_resink_prep_pos0(m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, cs);
+                            gdn_resink_prep_pos0(*ssp, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, cs);
                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y,
                                            m.y_h, T, cs);
-                            gdn_resink_apply_pos0(m.y_h, gdn_y_bf16, cs);
-                        } else if (!fused_gdn)
+                            gdn_resink_apply_pos0(*ssp, m.y_h, gdn_y_bf16, cs);
+                        } else
+#endif
+                        if (!fused_gdn)
                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
                         pt.mark(kPfGdnOut, cs);
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, 0, gdn_y_bf16 ? m.y_h : nullptr)) return false;
@@ -11580,10 +11614,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
                         const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
                         const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
+#if !defined(STRATA_GPU_METAL)
+                        const int64_t qsa_local_lm = qsa_index - ssp->qsa_ord0;
                         const bool resink_qsa_lm = p0 == strata::kernels::resink_pos0_at() && T >= 1;
                         if (resink_qsa_lm) {
-                            qsa_resink_save_v0(m.Vc, cs);
+                            qsa_resink_save_v0(*ssp, m.Vc, cs);
                         }
+#endif
                         if (st.kv_hybrid) {
                             // streamed: each half writes its part of the host copy and of the staging pool
                             strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, cs);
@@ -11643,9 +11680,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                            (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                                            strata::kernels::rope_scaling(), cs);
                             }
+#if !defined(STRATA_GPU_METAL)
                             if (p0 == strata::kernels::resink_pos0_at() && ((p0 / 4 + 1) * 4 <= p0 + T)) {
-                                qsa_pin_resink_block(qsa_index, st.idx_pooled, p0 / 4, cs);
+                                qsa_pin_resink_block(*ssp, qsa_local_lm, st.idx_pooled, p0 / 4, cs);
                             }
+#endif
                         } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                         pt.mark(kPfQsaSel, cs);
                         for (int64_t q0 = 0; q0 < T; q0 += m.sel_batch) {
@@ -11662,9 +11701,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                             m.sel_ids + q0 * m.cap, cs, active);
                         }
-                        if (strata::kernels::qsa_sentinels_active()) {
-                            qsa_cache_last_queries(qsa_index, m.q_idx, T, cs);
+#if !defined(STRATA_GPU_METAL)
+                        if (strata::kernels::qsa_sentinels_active() && ssp->layer_lo == 0 && ssp->layer_hi == g.n_layers) {
+                            qsa_cache_last_queries(*ssp, qsa_local_lm, m.q_idx, T, cs);
                         }
+#endif
                         const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                                            : core::qsa_attn_pools(st);
                         pt.mark(kPfQsaAttn, cs);
@@ -11684,9 +11725,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
                         pt.mark(kPfQsa, cs);
                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+#if !defined(STRATA_GPU_METAL)
                         if (resink_qsa_lm) {
-                            qsa_resink_apply_v0_out16(m.Qf, m.attn_h, qsa_o_bf16, cs);
+                            qsa_resink_apply_v0_out16(*ssp, m.Qf, m.attn_h, qsa_o_bf16, cs);
                         }
+#endif
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, 0, qsa_o_bf16 ? m.attn_h : nullptr)) return false;
                         ++qsa_index;
                     } else {

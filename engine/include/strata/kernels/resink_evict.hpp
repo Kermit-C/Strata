@@ -1,9 +1,10 @@
 // include/strata/kernels/resink_evict.hpp - Runtime state for opt-in ReSink seam regeneration
 // and QSA 4-token block eviction sentinels.
 //
-// Default path invariant: when `strata_evict` / `resink` is not requested, `resink_pos0_at()` is -1
-// and `qsa_sentinels_active()` is false (single relaxed atomic load, zero GPU kernel launches,
-// 100% bit-identical to stock Strata).
+// Default path invariant: unless opted in at process startup (`STRATA_RESINK_EVICT=1`, `STRATA_EVICT_MODE!=0`,
+// or `STRATA_RESINK!=0`), `resink_pos0_at()` is -1 and `qsa_sentinels_active()` is permanently false
+// (single relaxed atomic/static bool read, zero GPU kernel launches, 100% bit-identical to stock Strata,
+// and captured decode CUDA graphs never diverge from live sentinel state).
 #pragma once
 
 #include <atomic>
@@ -21,20 +22,19 @@ inline constexpr float kQsaPooledSentinelThr     =  20000.0f;
 inline constexpr float kQsaEvictedScore          = -1.0e30f;
 inline constexpr float kQsaSinkBonusScore        =  1.0e8f;
 
-inline std::atomic<bool>& qsa_sentinels_active_flag() {
-    static std::atomic<bool> flag{[] {
-        const char* e = std::getenv("STRATA_RESINK_EVICT");
-        return e != nullptr && e[0] != '\0' && e[0] != '0';
-    }()};
-    return flag;
+inline bool resink_evict_startup_enabled() {
+    static const bool enabled = [] {
+        auto nonzero = [](const char* name) {
+            const char* e = std::getenv(name);
+            return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+        };
+        return nonzero("STRATA_RESINK_EVICT") || nonzero("STRATA_EVICT_MODE") || nonzero("STRATA_RESINK");
+    }();
+    return enabled;
 }
 
 inline bool qsa_sentinels_active() {
-    return qsa_sentinels_active_flag().load(std::memory_order_relaxed);
-}
-
-inline void set_qsa_sentinels_active(bool on = true) {
-    qsa_sentinels_active_flag().store(on, std::memory_order_release);
+    return resink_evict_startup_enabled();
 }
 
 inline std::atomic<int64_t>& resink_pos0_slot() {

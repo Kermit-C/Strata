@@ -39,6 +39,25 @@ class StrataEvictSamplingKeys(unittest.TestCase):
         )
         self.assertEqual(keys, "")
 
+    def test_serializes_window_20k_keep_text_and_numeric_mode(self):
+        keys = StrataEngine.sampling_keys({
+            "strata_evict": {
+                "mode": "vis_snapkv",
+                "keep_vis": 0,
+                "keep_ratio": 1.0,
+                "window_tokens": 20480,
+                "resink": False,
+            },
+        })
+        self.assertEqual(
+            keys,
+            " evict_mode=2 evict_vis=0 evict_ratio=1.0000 evict_win=20480 resink=0",
+        )
+        keys_num = StrataEngine.sampling_keys({
+            "strata_evict": {"mode": 1, "window_tokens": 4096},
+        })
+        self.assertEqual(keys_num, " evict_mode=1 evict_win=4096")
+
     def test_ignores_out_of_range_or_bool_values(self):
         keys = StrataEngine.sampling_keys({
             "strata_evict": {

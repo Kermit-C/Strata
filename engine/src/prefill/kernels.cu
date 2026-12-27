@@ -5974,7 +5974,6 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
 }
 
 namespace {
-constexpr int kMaxTrackQsaLayers = 32;
 constexpr int kQsaIdxHeads = 4;
 constexpr int kQsaIdxDim = 128;
 constexpr int kQsaIdxWidth = kQsaIdxHeads * kQsaIdxDim;
@@ -5984,12 +5983,36 @@ constexpr int kQsaHeadDim = strata::core::kCompiledGeometry.head_dim;
 constexpr int kQsaKvWidth = kQsaKvHeads * kQsaHeadDim;
 constexpr int kQsaOutWidth = kQsaHeads * kQsaHeadDim;
 
-uint16_t* g_resink_gdn_y0_dev = nullptr;
-float* g_resink_qsa_v0_dev = nullptr;
-int64_t* g_pinned_sink_blk_dev = nullptr;
-float* g_saved_sink_val0_dev = nullptr;
-float* g_last_q_idx_dev = nullptr;
-bool g_last_q_idx_valid = false;
+using ResinkState = strata::core::SessionState::ResinkEvictState;
+
+ResinkState* ensure_resink_state(strata::core::SessionState& ss) {
+    if (ss.resink_evict) return ss.resink_evict.get();
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    auto deleter = [](ResinkState* p) {
+        if (p == nullptr) return;
+        int prev = -1;
+        const bool switch_dev = (p->device >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != p->device);
+        if (switch_dev) (void) cudaSetDevice(p->device);
+        if (p->pinned_sink_blk_dev) (void) cudaFree(p->pinned_sink_blk_dev);
+        if (p->saved_sink_val0_dev) (void) cudaFree(p->saved_sink_val0_dev);
+        if (p->last_q_idx_dev) (void) cudaFree(p->last_q_idx_dev);
+        if (p->gdn_y0_dev) (void) cudaFree(p->gdn_y0_dev);
+        if (p->qsa_v0_dev) (void) cudaFree(p->qsa_v0_dev);
+        if (p->evict_blks_dev) (void) cudaFree(p->evict_blks_dev);
+        if (p->live_count_dev) (void) cudaFree(p->live_count_dev);
+        if (switch_dev && prev >= 0) (void) cudaSetDevice(prev);
+        delete p;
+    };
+    auto st = std::shared_ptr<ResinkState>(new ResinkState{}, deleter);
+    st->device = dev;
+    st->n_slots = std::max<int64_t>(ss.qsa_alloc, 1);
+    ss.resink_evict = std::move(st);
+    return ss.resink_evict.get();
+}
 
 __global__ void gdn_resink_conv0_kernel(const float* __restrict__ qkv, const float* __restrict__ w,
                                         float* __restrict__ h) {
@@ -6046,38 +6069,38 @@ __global__ void qsa_resink_v0_gate_kernel(const float* __restrict__ v0_row, cons
     o16[i] = out_bf16 ? bf(val) : hf(val);
 }
 
-__global__ void qsa_init_pin_slots_kernel(int64_t* __restrict__ pinned, float* __restrict__ saved) {
-    const int i = threadIdx.x;
-    if (i < kMaxTrackQsaLayers) {
+__global__ void qsa_init_pin_slots_kernel(int64_t* __restrict__ pinned, float* __restrict__ saved, int64_t n_slots) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_slots) {
         pinned[i] = -1;
         saved[i] = 0.0f;
     }
 }
 
-__global__ void qsa_pin_sink_block_kernel(int qsa_layer, float* __restrict__ idx_pooled, int64_t sink_block,
+__global__ void qsa_pin_sink_block_kernel(int qsa_slot, float* __restrict__ idx_pooled, int64_t sink_block,
                                           int64_t* __restrict__ pinned, float* __restrict__ saved) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    const int64_t prev = pinned[qsa_layer];
+    const int64_t prev = pinned[qsa_slot];
     if (prev >= 0 && prev != sink_block) {
         const float cur0 = idx_pooled[(size_t) prev * kQsaIdxDim];
         if (cur0 >= strata::kernels::kQsaPooledSentinelThr) {
-            idx_pooled[(size_t) prev * kQsaIdxDim] = saved[qsa_layer];
+            idx_pooled[(size_t) prev * kQsaIdxDim] = saved[qsa_slot];
         }
     }
     const float orig0 = idx_pooled[(size_t) sink_block * kQsaIdxDim];
     if (fabsf(orig0) < strata::kernels::kQsaPooledSentinelThr) {
-        saved[qsa_layer] = orig0;
+        saved[qsa_slot] = orig0;
     }
     idx_pooled[(size_t) sink_block * kQsaIdxDim] = strata::kernels::kQsaPooledSinkSentinel;
-    pinned[qsa_layer] = sink_block;
+    pinned[qsa_slot] = sink_block;
 }
 
-__global__ void qsa_clear_evicted_pin_kernel(int qsa_layer, const float* __restrict__ idx_pooled,
+__global__ void qsa_clear_evicted_pin_kernel(int qsa_slot, const float* __restrict__ idx_pooled,
                                              int64_t* __restrict__ pinned) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
-        const int64_t p = pinned[qsa_layer];
+        const int64_t p = pinned[qsa_slot];
         if (p >= 0 && idx_pooled[(size_t) p * kQsaIdxDim] <= -strata::kernels::kQsaPooledSentinelThr) {
-            pinned[qsa_layer] = -1;
+            pinned[qsa_slot] = -1;
         }
     }
 }
@@ -6101,16 +6124,55 @@ __global__ void qsa_write_sentinel_list_kernel(float* __restrict__ idx_pooled, c
     if (b >= 0) idx_pooled[(size_t) b * kQsaIdxDim] = sentinel;
 }
 
-bool ensure_resink_pin_buffers(cudaStream_t cs) {
-    if (g_pinned_sink_blk_dev != nullptr && g_saved_sink_val0_dev != nullptr) return true;
-    if (cudaMalloc((void**) &g_pinned_sink_blk_dev, kMaxTrackQsaLayers * sizeof(int64_t)) != cudaSuccess ||
-        cudaMalloc((void**) &g_saved_sink_val0_dev, kMaxTrackQsaLayers * sizeof(float)) != cudaSuccess) {
+__global__ void qsa_count_live_outside_kernel(const float* __restrict__ idx_pooled, int64_t b_l1, int64_t b_win,
+                                              int64_t b_read, int64_t* __restrict__ out_count) {
+    __shared__ int64_t s_cnt[256];
+    int64_t local = 0;
+    for (int64_t b = (int64_t) threadIdx.x; b < b_l1; b += blockDim.x) {
+        if (idx_pooled[(size_t) b * kQsaIdxDim] > -strata::kernels::kQsaPooledSentinelThr) ++local;
+    }
+    for (int64_t b = b_win + (int64_t) threadIdx.x; b < b_read; b += blockDim.x) {
+        if (idx_pooled[(size_t) b * kQsaIdxDim] > -strata::kernels::kQsaPooledSentinelThr) ++local;
+    }
+    s_cnt[threadIdx.x] = local;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (threadIdx.x < s) s_cnt[threadIdx.x] += s_cnt[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) *out_count = s_cnt[0];
+}
+
+bool ensure_resink_pin_buffers(ResinkState& rs, cudaStream_t cs) {
+    if (rs.pinned_sink_blk_dev != nullptr && rs.saved_sink_val0_dev != nullptr) return true;
+    const size_t n = (size_t) std::max<int64_t>(rs.n_slots, 1);
+    int64_t* p_blk = nullptr;
+    float* p_val = nullptr;
+    if (cudaMalloc((void**) &p_blk, n * sizeof(int64_t)) != cudaSuccess ||
+        cudaMalloc((void**) &p_val, n * sizeof(float)) != cudaSuccess) {
         (void) cudaGetLastError();
-        g_pinned_sink_blk_dev = nullptr;
-        g_saved_sink_val0_dev = nullptr;
+        if (p_blk) (void) cudaFree(p_blk);
+        if (p_val) (void) cudaFree(p_val);
         return false;
     }
-    qsa_init_pin_slots_kernel<<<1, kMaxTrackQsaLayers, 0, cs>>>(g_pinned_sink_blk_dev, g_saved_sink_val0_dev);
+    rs.pinned_sink_blk_dev = p_blk;
+    rs.saved_sink_val0_dev = p_val;
+    const unsigned grid = (unsigned) ((n + 63) / 64);
+    qsa_init_pin_slots_kernel<<<grid, 64, 0, cs>>>(rs.pinned_sink_blk_dev, rs.saved_sink_val0_dev, (int64_t) n);
+    return true;
+}
+
+bool ensure_evict_scratch(ResinkState& rs, size_t need_blocks) {
+    if (need_blocks <= rs.evict_blks_cap && rs.evict_blks_dev != nullptr) return true;
+    const size_t cap = std::max<size_t>(need_blocks, std::max<size_t>(rs.evict_blks_cap * 2, 1024));
+    int32_t* buf = nullptr;
+    if (cudaMalloc((void**) &buf, cap * sizeof(int32_t)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (rs.evict_blks_dev != nullptr) (void) cudaFree(rs.evict_blks_dev);
+    rs.evict_blks_dev = buf;
+    rs.evict_blks_cap = cap;
     return true;
 }
 }  // namespace
@@ -6121,69 +6183,80 @@ void gdn_resink_conv_pos0(const float* qkv, const float* conv_w, float* h, float
     check("gdn_resink_conv_pos0");
 }
 
-void gdn_resink_prep_pos0(const float* h, float* gate, float* beta, const float* z, const float* gamma, float eps,
-                          void* stream) {
-    if (g_resink_gdn_y0_dev == nullptr) {
-        if (cudaMalloc((void**) &g_resink_gdn_y0_dev, (size_t) HV * S * sizeof(uint16_t)) != cudaSuccess) {
+void gdn_resink_prep_pos0(strata::core::SessionState& ss, const float* h, float* gate, float* beta, const float* z,
+                          const float* gamma, float eps, void* stream) {
+    ResinkState* rs = ensure_resink_state(ss);
+    if (rs == nullptr) return;
+    if (rs->gdn_y0_dev == nullptr) {
+        if (cudaMalloc((void**) &rs->gdn_y0_dev, (size_t) HV * S * sizeof(uint16_t)) != cudaSuccess) {
             (void) cudaGetLastError();
-            g_resink_gdn_y0_dev = nullptr;
+            rs->gdn_y0_dev = nullptr;
             return;
         }
     }
-    gdn_resink_prep0_kernel<<<HV, S, 0, (cudaStream_t) stream>>>(h, gate, beta, z, gamma, eps, g_resink_gdn_y0_dev);
+    gdn_resink_prep0_kernel<<<HV, S, 0, (cudaStream_t) stream>>>(h, gate, beta, z, gamma, eps, rs->gdn_y0_dev);
     check("gdn_resink_prep_pos0");
 }
 
-void gdn_resink_apply_pos0(uint16_t* y16, bool out_bf16, void* stream) {
-    if (g_resink_gdn_y0_dev == nullptr || y16 == nullptr) return;
+void gdn_resink_apply_pos0(strata::core::SessionState& ss, uint16_t* y16, bool out_bf16, void* stream) {
+    if (!ss.resink_evict || ss.resink_evict->gdn_y0_dev == nullptr || y16 == nullptr) return;
     gdn_resink_apply0_kernel<<<(HV * S + 255) / 256, 256, 0, (cudaStream_t) stream>>>(
-        g_resink_gdn_y0_dev, y16, out_bf16 ? 1 : 0);
+        ss.resink_evict->gdn_y0_dev, y16, out_bf16 ? 1 : 0);
     check("gdn_resink_apply_pos0");
 }
 
-void qsa_resink_save_v0(const float* v0_row, void* stream) {
+void qsa_resink_save_v0(strata::core::SessionState& ss, const float* v0_row, void* stream) {
     if (v0_row == nullptr) return;
-    if (g_resink_qsa_v0_dev == nullptr) {
-        if (cudaMalloc((void**) &g_resink_qsa_v0_dev, (size_t) kQsaKvWidth * sizeof(float)) != cudaSuccess) {
+    ResinkState* rs = ensure_resink_state(ss);
+    if (rs == nullptr) return;
+    if (rs->qsa_v0_dev == nullptr) {
+        if (cudaMalloc((void**) &rs->qsa_v0_dev, (size_t) kQsaKvWidth * sizeof(float)) != cudaSuccess) {
             (void) cudaGetLastError();
-            g_resink_qsa_v0_dev = nullptr;
+            rs->qsa_v0_dev = nullptr;
             return;
         }
     }
-    (void) cudaMemcpyAsync(g_resink_qsa_v0_dev, v0_row, (size_t) kQsaKvWidth * sizeof(float),
-                           cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
+    const cudaError_t ce = cudaMemcpyAsync(rs->qsa_v0_dev, v0_row, (size_t) kQsaKvWidth * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
+    if (ce != cudaSuccess) { (void) cudaGetLastError(); return; }
     check("qsa_resink_save_v0");
 }
 
-void qsa_resink_apply_v0_out16(const float* q_full, uint16_t* out16, bool out_bf16, void* stream) {
-    if (g_resink_qsa_v0_dev == nullptr || q_full == nullptr || out16 == nullptr) return;
+void qsa_resink_apply_v0_out16(strata::core::SessionState& ss, const float* q_full, uint16_t* out16, bool out_bf16,
+                               void* stream) {
+    if (!ss.resink_evict || ss.resink_evict->qsa_v0_dev == nullptr || q_full == nullptr || out16 == nullptr) return;
     qsa_resink_v0_gate_kernel<<<(kQsaOutWidth + 255) / 256, 256, 0, (cudaStream_t) stream>>>(
-        g_resink_qsa_v0_dev, q_full, out16, out_bf16 ? 1 : 0);
+        ss.resink_evict->qsa_v0_dev, q_full, out16, out_bf16 ? 1 : 0);
     check("qsa_resink_apply_v0_out16");
 }
 
-void qsa_pin_resink_block(int64_t qsa_layer, float* idx_pooled, int64_t sink_block, void* stream) {
-    if (qsa_layer < 0 || qsa_layer >= kMaxTrackQsaLayers || sink_block < 0 || !idx_pooled) return;
-    strata::kernels::set_qsa_sentinels_active(true);
+void qsa_pin_resink_block(strata::core::SessionState& ss, int64_t qsa_slot, float* idx_pooled, int64_t sink_block,
+                          void* stream) {
+    if (!strata::kernels::qsa_sentinels_active() || qsa_slot < 0 || sink_block < 0 || !idx_pooled) return;
+    ResinkState* rs = ensure_resink_state(ss);
+    if (rs == nullptr || qsa_slot >= rs->n_slots) return;
     cudaStream_t cs = (cudaStream_t) stream;
-    if (!ensure_resink_pin_buffers(cs)) return;
+    if (!ensure_resink_pin_buffers(*rs, cs)) return;
     qsa_pin_sink_block_kernel<<<1, 1, 0, cs>>>(
-        (int) qsa_layer, idx_pooled, sink_block, g_pinned_sink_blk_dev, g_saved_sink_val0_dev);
+        (int) qsa_slot, idx_pooled, sink_block, rs->pinned_sink_blk_dev, rs->saved_sink_val0_dev);
     check("qsa_pin_resink_block");
 }
 
-void qsa_cache_last_queries(int64_t qsa_layer, const float* q_idx, int64_t T, void* stream) {
-    if (qsa_layer < 0 || qsa_layer >= kMaxTrackQsaLayers || T <= 0 || !q_idx) return;
-    if (g_last_q_idx_dev == nullptr) {
-        if (cudaMalloc((void**) &g_last_q_idx_dev, (size_t) kMaxTrackQsaLayers * kQsaIdxWidth * sizeof(float)) != cudaSuccess) {
+void qsa_cache_last_queries(strata::core::SessionState& ss, int64_t qsa_slot, const float* q_idx, int64_t T,
+                            void* stream) {
+    if (!strata::kernels::qsa_sentinels_active() || qsa_slot < 0 || T <= 0 || !q_idx) return;
+    ResinkState* rs = ensure_resink_state(ss);
+    if (rs == nullptr || qsa_slot >= rs->n_slots) return;
+    if (rs->last_q_idx_dev == nullptr) {
+        if (cudaMalloc((void**) &rs->last_q_idx_dev, (size_t) rs->n_slots * kQsaIdxWidth * sizeof(float)) != cudaSuccess) {
             (void) cudaGetLastError();
-            g_last_q_idx_dev = nullptr;
+            rs->last_q_idx_dev = nullptr;
             return;
         }
     }
     qsa_mean_last_q_kernel<<<kQsaIdxWidth / 128, 128, 0, (cudaStream_t) stream>>>(
-        q_idx, T, 32, g_last_q_idx_dev + qsa_layer * kQsaIdxWidth);
-    g_last_q_idx_valid = true;
+        q_idx, T, 32, rs->last_q_idx_dev + qsa_slot * kQsaIdxWidth);
+    rs->last_q_idx_valid = true;
     check("qsa_cache_last_queries");
 }
 
@@ -6192,17 +6265,17 @@ resink_evict_api::EvictStats qsa_evict_zone_b(
     int64_t read_from_tok, const std::vector<std::pair<int64_t, int64_t>>& stale_img_spans,
     float keep_ratio, void* stream) {
     resink_evict_api::EvictStats stats{};
-    if (evict_mode <= 0 || ss.qsa_alloc <= 0 || !ss.qsa_states) return stats;
+    if (!strata::kernels::qsa_sentinels_active() || evict_mode <= 0 || ss.qsa_alloc <= 0 || !ss.qsa_states) return stats;
     constexpr int64_t R = 4;
     const int64_t b_l1 = (std::max<int64_t>(0, l1_end_tok) + R - 1) / R;
     const int64_t b_win = std::max<int64_t>(b_l1, win_start_tok / R);
     const int64_t b_read = read_from_tok / R;
-    // Keep at least 520 non-evicted blocks (> 2048 QSA top-k width) across Zone A + Zone C so top-k never starves.
-    if (b_win <= b_l1 || b_read <= b_win || (b_l1 + (b_read - b_win)) < 520) return stats;
+    if (b_win <= b_l1 || b_read <= b_win) return stats;
 
-    strata::kernels::set_qsa_sentinels_active(true);
+    ResinkState* rs = ensure_resink_state(ss);
+    if (rs == nullptr) return stats;
     cudaStream_t cs = (cudaStream_t) stream;
-    const int64_t n_layers = std::min<int64_t>(ss.qsa_alloc, kMaxTrackQsaLayers);
+    const int64_t n_layers = std::min<int64_t>(ss.qsa_alloc, rs->n_slots);
     const int64_t zone_b_len = b_win - b_l1;
 
     // 1. Classify Zone B blocks into visual (0-Vis-KV) vs text candidates.
@@ -6213,22 +6286,55 @@ resink_evict_api::EvictStats qsa_evict_zone_b(
         for (int64_t b = sb0; b < sb1; ++b) is_vis[(size_t) (b - b_l1)] = 1;
     }
 
+    // Count actual live (non-evicted) blocks in Zone A + Zone C on layer 0 so the 520-block floor holds
+    // even if earlier turns evicted blocks that later fell inside an expanded Zone C window.
+    int64_t live_outside = -1;
+    if (rs->live_count_dev == nullptr) {
+        if (cudaMalloc((void**) &rs->live_count_dev, sizeof(int64_t)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            rs->live_count_dev = nullptr;
+        }
+    }
+    if (rs->live_count_dev != nullptr) {
+        const auto& st0 = ss.qsa_states[ss.qsa_ord0];
+        qsa_count_live_outside_kernel<<<1, 256, 0, cs>>>(st0.idx_pooled, b_l1, b_win, b_read, rs->live_count_dev);
+        if (cudaMemcpyAsync(&live_outside, rs->live_count_dev, sizeof(int64_t), cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+            (void) cudaGetLastError();
+            live_outside = -1;
+        }
+    }
+
     // Copy Zone B pooled keys [b_l1 .. b_win) + cached last queries to host (~few hundred KB) for exact
     // multi-layer QSA-Snap scoring + 3-block 1D max-pool smoothing.
     std::vector<float> host_q((size_t) n_layers * kQsaIdxWidth, 0.0f);
-    const bool have_q = g_last_q_idx_valid && g_last_q_idx_dev != nullptr &&
-                        cudaMemcpyAsync(host_q.data(), g_last_q_idx_dev, host_q.size() * sizeof(float),
-                                        cudaMemcpyDeviceToHost, cs) == cudaSuccess;
+    bool have_q = false;
+    if (rs->last_q_idx_valid && rs->last_q_idx_dev != nullptr) {
+        if (cudaMemcpyAsync(host_q.data(), rs->last_q_idx_dev, host_q.size() * sizeof(float),
+                            cudaMemcpyDeviceToHost, cs) == cudaSuccess) {
+            have_q = true;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
     std::vector<std::vector<float>> host_k((size_t) n_layers, std::vector<float>((size_t) zone_b_len * kQsaIdxDim));
+    bool d2h_ok = true;
     for (int64_t l = 0; l < n_layers; ++l) {
         const auto& st = ss.qsa_states[ss.qsa_ord0 + l];
-        (void) cudaMemcpyAsync(host_k[(size_t) l].data(), st.idx_pooled + (size_t) b_l1 * kQsaIdxDim,
-                               (size_t) zone_b_len * kQsaIdxDim * sizeof(float), cudaMemcpyDeviceToHost, cs);
+        if (cudaMemcpyAsync(host_k[(size_t) l].data(), st.idx_pooled + (size_t) b_l1 * kQsaIdxDim,
+                            (size_t) zone_b_len * kQsaIdxDim * sizeof(float), cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+            (void) cudaGetLastError();
+            d2h_ok = false;
+            break;
+        }
     }
-    (void) cudaStreamSynchronize(cs);
+    if (!d2h_ok || cudaStreamSynchronize(cs) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return stats;
+    }
+    if (live_outside < 0) live_outside = b_l1 + (b_read - b_win);
 
-    std::vector<int32_t> to_evict;
-    to_evict.reserve((size_t) zone_b_len);
+    std::vector<int32_t> vis_evict;
+    vis_evict.reserve((size_t) zone_b_len);
     std::vector<int64_t> text_cands;
     text_cands.reserve((size_t) zone_b_len);
 
@@ -6240,23 +6346,40 @@ resink_evict_api::EvictStats qsa_evict_zone_b(
             continue;
         }
         if (is_vis[(size_t) idx]) {
-            to_evict.push_back((int32_t) b);
-            ++stats.vis_blocks_evicted;
+            vis_evict.push_back((int32_t) b);
         } else {
             text_cands.push_back(idx);
         }
     }
 
+    // Never allow total live blocks across [0, b_read) to fall below 520 (> 512 top-k blocks).
+    const int64_t live_zone_b = (int64_t) vis_evict.size() + (int64_t) text_cands.size();
+    const int64_t total_live = live_outside + live_zone_b;
+    const int64_t max_evict = std::max<int64_t>(0, total_live - 520);
+    if (max_evict <= 0) {
+        stats.text_blocks_kept = (int64_t) text_cands.size();
+        return stats;
+    }
+
+    std::vector<int32_t> to_evict;
+    to_evict.reserve((size_t) std::min<int64_t>(max_evict, live_zone_b));
+    const int64_t vis_take = std::min<int64_t>((int64_t) vis_evict.size(), max_evict);
+    for (int64_t i = 0; i < vis_take; ++i) to_evict.push_back(vis_evict[(size_t) i]);
+    stats.vis_blocks_evicted = vis_take;
+
+    const int64_t text_budget = max_evict - vis_take;
     const float eff_ratio = (evict_mode == 1) ? 0.0f : std::clamp(keep_ratio, 0.0f, 1.0f);
     const int64_t n_text = (int64_t) text_cands.size();
     const int64_t want_keep = (int64_t) std::llround((double) n_text * (double) eff_ratio);
+    const int64_t want_evict_text = std::min<int64_t>(text_budget, std::max<int64_t>(0, n_text - want_keep));
 
-    if (want_keep <= 0) {
-        for (int64_t idx : text_cands) {
-            to_evict.push_back((int32_t) (b_l1 + idx));
-            ++stats.text_blocks_evicted;
-        }
-    } else if (want_keep < n_text) {
+    if (want_evict_text <= 0) {
+        stats.text_blocks_kept = n_text;
+    } else if (want_evict_text >= n_text) {
+        for (int64_t idx : text_cands) to_evict.push_back((int32_t) (b_l1 + idx));
+        stats.text_blocks_evicted = n_text;
+        stats.text_blocks_kept = 0;
+    } else {
         std::vector<float> raw_score((size_t) zone_b_len, -1.0f);
         for (int64_t idx : text_cands) {
             float sc = 0.0f;
@@ -6288,37 +6411,49 @@ resink_evict_api::EvictStats qsa_evict_zone_b(
             if (idx + 1 < zone_b_len && raw_score[(size_t) (idx + 1)] > pooled_sc) pooled_sc = raw_score[(size_t) (idx + 1)];
             ranked.push_back({pooled_sc, idx});
         }
-        std::nth_element(ranked.begin(), ranked.begin() + (n_text - want_keep), ranked.end(),
+        std::nth_element(ranked.begin(), ranked.begin() + want_evict_text, ranked.end(),
                          [](const auto& a, const auto& b) { return a.first < b.first; });
-        for (int64_t i = 0; i < n_text - want_keep; ++i) {
+        for (int64_t i = 0; i < want_evict_text; ++i) {
             to_evict.push_back((int32_t) (b_l1 + ranked[(size_t) i].second));
-            ++stats.text_blocks_evicted;
         }
-        stats.text_blocks_kept = want_keep;
-    } else {
-        stats.text_blocks_kept = n_text;
+        stats.text_blocks_evicted = want_evict_text;
+        stats.text_blocks_kept = n_text - want_evict_text;
     }
 
     if (!to_evict.empty()) {
-        int32_t* d_blks = nullptr;
-        const size_t bytes = to_evict.size() * sizeof(int32_t);
-        if (cudaMalloc((void**) &d_blks, bytes) == cudaSuccess) {
-            (void) cudaMemcpyAsync(d_blks, to_evict.data(), bytes, cudaMemcpyHostToDevice, cs);
-            const unsigned grid = (unsigned) ((to_evict.size() + 255) / 256);
-            for (int64_t l = 0; l < ss.qsa_alloc; ++l) {
-                auto& st = ss.qsa_states[ss.qsa_ord0 + l];
-                qsa_write_sentinel_list_kernel<<<grid, 256, 0, cs>>>(
-                    st.idx_pooled, d_blks, (int64_t) to_evict.size(), strata::kernels::kQsaPooledEvictedSentinel);
-                const int64_t slot_l = l < kMaxTrackQsaLayers ? l : -1;
-                if (slot_l >= 0 && g_pinned_sink_blk_dev != nullptr) {
-                    qsa_clear_evicted_pin_kernel<<<1, 1, 0, cs>>>((int) slot_l, st.idx_pooled, g_pinned_sink_blk_dev);
-                }
+        if (!ensure_evict_scratch(*rs, to_evict.size())) {
+            stats.vis_blocks_evicted = 0;
+            stats.text_blocks_evicted = 0;
+            stats.text_blocks_kept = n_text;
+            return stats;
+        }
+        rs->host_evict_blks = to_evict;
+        const size_t bytes = rs->host_evict_blks.size() * sizeof(int32_t);
+        if (cudaMemcpyAsync(rs->evict_blks_dev, rs->host_evict_blks.data(), bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+            (void) cudaGetLastError();
+            stats.vis_blocks_evicted = 0;
+            stats.text_blocks_evicted = 0;
+            stats.text_blocks_kept = n_text;
+            return stats;
+        }
+        const unsigned grid = (unsigned) ((rs->host_evict_blks.size() + 255) / 256);
+        for (int64_t l = 0; l < ss.qsa_alloc; ++l) {
+            auto& st = ss.qsa_states[ss.qsa_ord0 + l];
+            qsa_write_sentinel_list_kernel<<<grid, 256, 0, cs>>>(
+                st.idx_pooled, rs->evict_blks_dev, (int64_t) rs->host_evict_blks.size(),
+                strata::kernels::kQsaPooledEvictedSentinel);
+            if (l < rs->n_slots && rs->pinned_sink_blk_dev != nullptr) {
+                qsa_clear_evicted_pin_kernel<<<1, 1, 0, cs>>>((int) l, st.idx_pooled, rs->pinned_sink_blk_dev);
             }
-            (void) cudaStreamSynchronize(cs);
-            (void) cudaFree(d_blks);
+        }
+        if (cudaGetLastError() != cudaSuccess) {
+            stats.vis_blocks_evicted = 0;
+            stats.text_blocks_evicted = 0;
+            stats.text_blocks_kept = n_text;
+            return stats;
         }
         if (ss.shared_kv) {
-            stats.phys_pages_freed = strata::core::shared_kv_evict_pages(ss, to_evict, stream);
+            stats.phys_pages_freed = strata::core::shared_kv_evict_pages(ss, rs->host_evict_blks, stream);
         }
     }
     return stats;

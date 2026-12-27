@@ -84,6 +84,9 @@ struct ConversationKv {
     int format = 0;
     int64_t cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
     ConversationBuffer k, v, k_scale, v_scale, pooled;
+    // Opt-in ReSink/Zone-B eviction: non-empty only when saved from a shared_kv session with kSharedKvEvictedPage (-2)
+    // holes; 1 marks an evicted logical page so restore skips allocating a physical page for it.
+    std::vector<uint8_t> evicted_pages;
     // STRATA_PARK_VRAM_MIB: the tag this layer's parts were recorded under in the park's VRAM slot (0: none).  Set by
     // conversation_kv_save; a restore that finds the slot copies from it instead of from the buffers above.
     uint64_t dev_tag = 0;

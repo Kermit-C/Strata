@@ -24323,6 +24323,41 @@ int main(int argc, char** argv) {
                 }
             }
             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
+            static const int env_evict_mode = [] {
+                const char* e = std::getenv("STRATA_EVICT_MODE");
+                return (e && e[0]) ? std::clamp(std::atoi(e), 0, 2) : 0;
+            }();
+            static const int env_evict_vis = [] {
+                const char* e = std::getenv("STRATA_EVICT_VIS");
+                return (e && e[0]) ? std::max(0, std::atoi(e)) : 1;
+            }();
+            static const float env_evict_ratio = [] {
+                const char* e = std::getenv("STRATA_EVICT_RATIO");
+                return (e && e[0]) ? std::clamp(std::strtof(e, nullptr), 0.0f, 1.0f) : 0.15f;
+            }();
+            static const int64_t env_evict_win = [] {
+                const char* e = std::getenv("STRATA_EVICT_WIN");
+                return (e && e[0]) ? std::max<int64_t>(64, std::atoll(e)) : (int64_t) 2048;
+            }();
+            static const int env_resink = [] {
+                const char* e = std::getenv("STRATA_RESINK");
+                return (e && e[0]) ? (std::atoi(e) != 0 ? 1 : 0) : 0;
+            }();
+            int eff_evict_mode = req_evict_mode >= 0 ? req_evict_mode : env_evict_mode;
+            const int eff_evict_vis = req_evict_vis >= 0 ? req_evict_vis : env_evict_vis;
+            const float eff_evict_ratio = req_evict_ratio >= 0.0f ? req_evict_ratio : env_evict_ratio;
+            const int64_t eff_evict_win = req_evict_win >= 0 ? req_evict_win : env_evict_win;
+            bool eff_resink = (req_resink >= 0 ? req_resink : env_resink) != 0;
+            if ((eff_evict_mode > 0 || eff_resink) && !strata::kernels::resink_evict_startup_enabled()) {
+                static bool warned_evict_startup = false;
+                if (!warned_evict_startup) {
+                    std::fprintf(stderr, "strata evict: ignoring per-request strata_evict/resink because "
+                                         "STRATA_RESINK_EVICT=1 was not set at startup\n");
+                    warned_evict_startup = true;
+                }
+                eff_evict_mode = 0;
+                eff_resink = false;
+            }
 #ifdef STRATA_WITH_LOOP
             if (req_loop_passes_set) {
                 if (!req_la.loaded()) {
@@ -24979,7 +25014,7 @@ int main(int argc, char** argv) {
             // Only where the slot is the best source (nothing parked holds more) and the turn is short enough
             // (STRATA_SLOT_READ_MAX); pictures, logprobs and a pinned prefix take the usual path.
             if (slot_read && req_slot_read && admit_slot >= 0 && !geni && req_imgs.empty() && req_logprobs < 0 &&
-                req_pin == 0 && req_evict_mode <= 0 && req_resink <= 0 && !bs[(size_t) admit_slot].partial) {
+                req_pin == 0 && eff_evict_mode <= 0 && !eff_resink && !bs[(size_t) admit_slot].partial) {
                 const int b = admit_slot;
                 const ConvCheckpoint* rd_ck = nullptr;
                 int64_t rd_from = -1;
@@ -27949,7 +27984,7 @@ int main(int argc, char** argv) {
             //     layer-major Prefill::run_multi pass directly into bslot_ss[0][slot_i] + batched K-row 1st-tok verify.
             const bool kqp_coalesce_stacked = strata::core::kqp_parallel_coalesce_bgen_stacked();
             if (strata::core::kqp_parallel_coalesce_bgen() && admit_slot >= 0 && !geni && req_imgs.empty() &&
-                req_logprobs < 0 && req_pin == 0 && req_evict_mode <= 0 && req_resink <= 0 && req_hold_n < 0 &&
+                req_logprobs < 0 && req_pin == 0 && eff_evict_mode <= 0 && !eff_resink && req_hold_n < 0 &&
                 req_bias.empty() && req_sp.greedy &&
                 hist_n == 0 && !piped && stages.empty() && !multi_gpu && !batch_df2 &&
                 !(batch_mtp && strata::core::kqp_strix_active()) && !o.vram_elastic &&
@@ -28378,34 +28413,9 @@ int main(int argc, char** argv) {
             const bool allow_async_refill = refill_async_env && pf_parts.size() == 1 && !refill_blocking() &&
                                             !pipe && !clone_admission && !multi_gpu && stages.empty() &&
                                             !peer.valid() && !o.prefill_head_alias;
-            static const int env_evict_mode = [] {
-                const char* e = std::getenv("STRATA_EVICT_MODE");
-                return (e && e[0]) ? std::clamp(std::atoi(e), 0, 2) : 0;
-            }();
-            static const int env_evict_vis = [] {
-                const char* e = std::getenv("STRATA_EVICT_VIS");
-                return (e && e[0]) ? std::max(0, std::atoi(e)) : 1;
-            }();
-            static const float env_evict_ratio = [] {
-                const char* e = std::getenv("STRATA_EVICT_RATIO");
-                return (e && e[0]) ? std::clamp(std::strtof(e, nullptr), 0.0f, 1.0f) : 0.15f;
-            }();
-            static const int64_t env_evict_win = [] {
-                const char* e = std::getenv("STRATA_EVICT_WIN");
-                return (e && e[0]) ? std::max<int64_t>(64, std::atoll(e)) : (int64_t) 2048;
-            }();
-            static const int env_resink = [] {
-                const char* e = std::getenv("STRATA_RESINK");
-                return (e && e[0]) ? (std::atoi(e) != 0 ? 1 : 0) : 0;
-            }();
-            const int eff_evict_mode = req_evict_mode >= 0 ? req_evict_mode : env_evict_mode;
-            const int eff_evict_vis = req_evict_vis >= 0 ? req_evict_vis : env_evict_vis;
-            const float eff_evict_ratio = req_evict_ratio >= 0.0f ? req_evict_ratio : env_evict_ratio;
-            const int64_t eff_evict_win = req_evict_win >= 0 ? req_evict_win : env_evict_win;
-            const bool eff_resink = (req_resink >= 0 ? req_resink : env_resink) != 0;
             int64_t resink_seam = -1;
 #if !defined(STRATA_GPU_METAL)
-            if ((eff_evict_mode > 0 || eff_resink) && !multi_gpu && read_from > 0 && read_from < n) {
+            if ((eff_evict_mode > 0 || eff_resink) && !multi_gpu && read_from > 0 && read_from < n - 1) {
                 int64_t l1_end = 0;
                 if (o.turn_token >= 0 && n > 2) {
                     const int64_t sys_role_tok = (ids[0] == o.turn_token) ? ids[1] : -1;
@@ -28416,20 +28426,26 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                // Always keep at least the first 4-token block (token 0 attention sink) outside Zone B.
+                if (l1_end == 0) l1_end = std::min<int64_t>(read_from, 4);
                 const int64_t evict_frontier = (req_pin > 0 && req_pin <= read_from) ? req_pin : read_from;
                 const int64_t win_start = std::max<int64_t>(l1_end, evict_frontier - eff_evict_win);
                 if (eff_evict_mode > 0 && win_start > l1_end) {
                     std::vector<std::pair<int64_t, int64_t>> l2_imgs;
+                    int new_imgs = 0;
                     for (const ImgKey& ik : req_imgs) {
-                        if (ik.start >= l1_end && ik.start < evict_frontier) {
+                        if (ik.start >= evict_frontier) {
+                            ++new_imgs;
+                        } else if (ik.start >= l1_end) {
                             int64_t ie = ik.start;
                             while (ie < evict_frontier && ids[(size_t) ie] == kImagePad) ++ie;
                             if (ie > ik.start) l2_imgs.push_back({ik.start, ie});
                         }
                     }
+                    const int hist_keep = std::max(0, eff_evict_vis - new_imgs);
                     std::vector<std::pair<int64_t, int64_t>> stale_imgs;
-                    if ((int) l2_imgs.size() > eff_evict_vis) {
-                        stale_imgs.assign(l2_imgs.begin(), l2_imgs.end() - eff_evict_vis);
+                    if ((int) l2_imgs.size() > hist_keep) {
+                        stale_imgs.assign(l2_imgs.begin(), l2_imgs.end() - hist_keep);
                     }
                     const auto ev_st = strata::prefill::qsa_evict_zone_b(
                         ss, eff_evict_mode, l1_end, win_start, read_from, stale_imgs, eff_evict_ratio, nullptr);

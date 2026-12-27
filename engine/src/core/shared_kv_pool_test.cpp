@@ -531,6 +531,96 @@ int main() {
               "deferred MTP: remove speculative rows while retaining each first saved commit row");
     }
 
+    // 13. Opt-in Zone-B eviction (kSharedKvEvictedPage = -2): evict_pages, share_prefix, clone_prefix,
+    //     coalesce_runs, prepare_restore (park/restore VRAM retention), and release_from.
+    {
+        SharedKvPageCore ev;
+        ev.init(16, 4);  // 16 pages = 64 tokens
+        std::vector<int32_t> pt1(16, -1), pt2(16, -1), pt3(16, -1), src_p, dst_p;
+        int64_t act1 = 0, act2 = 0, act3 = 0, sh_n = 0;
+        std::string eerr;
+
+        // Allocate 10 logical pages (40 tokens) into slot 1: pages 0..9.
+        check(ev.prepare_write(pt1.data(), 16, act1, 0, 40, eerr).ok && act1 == 10 && ev.used_pages == 10,
+              "evict test: alloc 10 logical pages into slot 1");
+
+        // Evict middle Zone-B pages {2, 3, 5, 6} (plus out-of-range -1 and 15).
+        const int64_t freed1 = ev.evict_pages(pt1.data(), act1, {-1, 2, 3, 5, 6, 15});
+        check(freed1 == 4 && ev.used_pages == 6 && ev.free_pages() == 10 &&
+              pt1[2] == kSharedKvEvictedPage && pt1[3] == kSharedKvEvictedPage &&
+              pt1[5] == kSharedKvEvictedPage && pt1[6] == kSharedKvEvictedPage &&
+              pt1[0] >= 0 && pt1[1] >= 0 && pt1[4] >= 0 && pt1[7] >= 0 && pt1[8] >= 0 && pt1[9] >= 0,
+              "evict_pages frees 4 exclusive pages, marks -2, ignores out-of-range");
+
+        // Re-evicting already-evicted pages is a safe no-op.
+        check(ev.evict_pages(pt1.data(), act1, {2, 3, 5}) == 0 && ev.used_pages == 6,
+              "evict_pages on already-evicted pages is idempotent (0 freed)");
+
+        // Coalesce runs skips -2 holes cleanly into 3 runs: [0..1], [4..4], [7..9].
+        std::vector<SharedKvPageRun> eruns;
+        check(shared_kv_coalesce_runs(pt1.data(), act1, eruns, eerr) &&
+              eruns.size() == 3 &&
+              eruns[0].logical_start == 0 && eruns[0].count == 2 &&
+              eruns[1].logical_start == 4 && eruns[1].count == 1 &&
+              eruns[2].logical_start == 7 && eruns[2].count == 3,
+              "shared_kv_coalesce_runs skips -2 holes and preserves contiguous live runs");
+        // Unmapped -1 pages are still rejected.
+        pt1[10] = -1;
+        check(!shared_kv_coalesce_runs(pt1.data(), 11, eruns, eerr),
+              "shared_kv_coalesce_runs still rejects unmapped -1 pages");
+
+        // share_prefix preserves -2 holes and increments refcount only on the 6 live pages.
+        check(ev.share_prefix(pt1.data(), 16, pt2.data(), 16, act2, 40, sh_n, eerr) &&
+              sh_n == 10 && act2 == 10 && ev.used_pages == 6 &&
+              pt2[2] == kSharedKvEvictedPage && pt2[9] == pt1[9] &&
+              ev.refcount[(size_t) pt1[9]] == 2u,
+              "share_prefix with -2 holes keeps full act2=10 and shares only 6 live pages");
+
+        // Evicting a shared page from slot 2 drops refcount 2->1 without freeing the physical page yet.
+        const int64_t freed_shared = ev.evict_pages(pt2.data(), act2, {4});
+        check(freed_shared == 0 && pt2[4] == kSharedKvEvictedPage && pt1[4] >= 0 &&
+              ev.refcount[(size_t) pt1[4]] == 1u && ev.used_pages == 6,
+              "evict_pages on refcount==2 page decrements refcount without freeing physical page");
+
+        // clone_prefix allocates only live pages (6) while keeping full logical table extent (act3=10, tail 7..9 valid).
+        check(ev.clone_prefix(pt1.data(), 16, pt3.data(), 16, act3, 40, src_p, dst_p, eerr) &&
+              act3 == 10 && (int64_t) src_p.size() == 6 && (int64_t) dst_p.size() == 6 &&
+              ev.used_pages == 12 &&
+              pt3[2] == kSharedKvEvictedPage && pt3[3] == kSharedKvEvictedPage &&
+              pt3[5] == kSharedKvEvictedPage && pt3[6] == kSharedKvEvictedPage &&
+              pt3[7] >= 0 && pt3[8] >= 0 && pt3[9] >= 0 && pt3[9] != pt1[9],
+              "clone_prefix with -2 holes has src_pages(6) < act3(10) and preserves Zone-C tail [7..9]");
+
+        // prepare_restore preserves evicted -2 holes without allocating physical pages for them.
+        std::vector<uint8_t> ev_mask(10, 0u);
+        ev_mask[2] = ev_mask[3] = ev_mask[5] = ev_mask[6] = 1u;
+        ev.release_from(pt3.data(), act3, 0);
+        check(act3 == 0 && ev.used_pages == 6 && pt3[2] == -1 && pt3[9] == -1,
+              "release_from clears both live and -2 evicted pages back to -1");
+        auto rr = ev.prepare_restore(pt3.data(), 16, act3, 40, ev_mask, eerr);
+        check(rr.ok && act3 == 10 && ev.used_pages == 12 &&
+              rr.dirty_lo == 0 && rr.dirty_hi == 9 &&
+              pt3[2] == kSharedKvEvictedPage && pt3[3] == kSharedKvEvictedPage &&
+              pt3[5] == kSharedKvEvictedPage && pt3[6] == kSharedKvEvictedPage &&
+              pt3[0] >= 0 && pt3[9] >= 0,
+              "prepare_restore allocates only 6 live pages and restores -2 holes");
+
+        // prepare_restore atomic OOM rollback leaves pool and table clean.
+        ev.release_from(pt3.data(), act3, 0);
+        std::vector<uint8_t> big_mask(16, 0u);
+        big_mask[1] = 1u;  // needs 15 pages, only 10 free
+        auto rr_oom = ev.prepare_restore(pt3.data(), 16, act3, 64, big_mask, eerr);
+        check(!rr_oom.ok && act3 == 0 && ev.used_pages == 6 && pt3[0] == -1 && pt3[1] == -1,
+              "prepare_restore OOM fails atomically with 0 leaked pages or table writes");
+
+        // Full cleanup returns 100% of physical pages (0 leaks).
+        ev.release_from(pt1.data(), act1, 0);
+        ev.release_from(pt2.data(), act2, 0);
+        ev.release_from(pt3.data(), act3, 0);
+        check(ev.used_pages == 0 && ev.free_pages() == 16 && act1 == 0 && act2 == 0 && act3 == 0,
+              "evict test: releasing all slots returns 16/16 physical pages (0 leaks)");
+    }
+
     std::printf(g_fail == 0 ? "shared_kv_pool_test: all passed\n" : "shared_kv_pool_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }
