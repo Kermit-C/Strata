@@ -67,7 +67,7 @@ import { detectBackend, currentBackend, streamChat, inferenceLine } from './infe
 import { CONTEXT_TOKENS, VARIANTS, localModels, variant } from './catalog.mjs';
 import { browseLocalModels, inspectLocalModel } from './local-models.mjs';
 import { keepStreamAlive } from './stream-beat.mjs';
-import { EventHub, InvalidJsonError, badRequest, error, json, readBody, readRaw, requestUrl, sameSecret, uid } from './util.mjs';
+import { EventHub, InvalidJsonError, RequestBodyError, badRequest, error, json, readBody, readRaw, requestUrl, sameSecret, uid } from './util.mjs';
 import { createUploads } from './chat-uploads.mjs';
 import { createNativeDrops } from './native-drop.mjs';
 import { createVisionProbe, effectiveContext, effectiveVision, readsPicturesByDefault } from './vision-probe.mjs';
@@ -1183,6 +1183,10 @@ const server = http.createServer(async (req, res) => {
     }
     return await staticFile(req, res, path);
   } catch (err) {
+    if (err instanceof RequestBodyError) {
+      if (res.headersSent) { res.end(); return; }
+      return json(res, err.status, { error: err.message, code: err.code }, err.headers);
+    }
     console.error('[strata]', err);
     if (res.headersSent) { res.end(); return; }   // a stream already began: it ends here (a second writeHead would throw out of this handler and end the process)
     error(res, 500, err.message ?? 'Internal error');
@@ -2868,12 +2872,19 @@ async function openai(req, res, path, method, via) {
   try {
     return await routeInference(req, res, path, method, via);
   } catch (err) {
-    if (!(err instanceof InvalidJsonError)) throw err;
+    if (!(err instanceof RequestBodyError)) throw err;
     if (res.headersSent) return res.end();
-    const message = 'Invalid JSON in request body';
-    const detail = { type: 'invalid_request_error', message };
-    if (path === '/v1/messages') return json(res, 400, { type: 'error', error: detail });
-    return json(res, 400, { error: { ...detail, param: null, code: 'invalid_json' } });
+    const headers = err.headers ?? undefined;
+    if (err instanceof InvalidJsonError) {
+      const message = 'Invalid JSON in request body';
+      const detail = { type: 'invalid_request_error', message };
+      if (path === '/v1/messages') return json(res, 400, { type: 'error', error: detail }, headers);
+      return json(res, 400, { error: { ...detail, param: null, code: 'invalid_json' } }, headers);
+    }
+    const type = err.status === 413 ? 'request_too_large' : 'invalid_request_error';
+    const detail = { type, message: err.message };
+    if (path === '/v1/messages') return json(res, err.status, { type: 'error', error: detail }, headers);
+    return json(res, err.status, { error: { ...detail, param: null, code: err.code } }, headers);
   }
 }
 

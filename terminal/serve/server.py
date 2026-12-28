@@ -311,6 +311,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     asks_greedy,
     check_request_sampling,
     clean_shared_defaults,
+    decode_gzip_body,
     default_model_name,
     desktop_vram_note,
     explicit_no_key,
@@ -327,6 +328,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     origin_allowed,
     origins_of,
     parse_config_text,
+    parse_content_encoding,
     read_config,
     mtp_greedy_default,
     request_asks_sampling,
@@ -8814,21 +8816,25 @@ def make_handler(svc: Service):
                     raise BadBody(400, "malformed chunked request body")
 
         def _body(self) -> bytes:
+            raw_enc = self.headers.get_all("Content-Encoding") if hasattr(self.headers, "get_all") else self.headers.get("Content-Encoding")
+            encoding = parse_content_encoding(raw_enc)
             self.body_read = True
             limit = body_limit()
             if self._chunked():
-                return self._read_chunked(limit)
-            try:
-                length = int(self.headers.get("Content-Length", 0))
-            except ValueError:
-                raise BadBody(400, "invalid Content-Length") from None
-            if length < 0:
-                raise BadBody(400, "invalid Content-Length")
-            if length > limit:
-                self.close_connection = True               # the body is not read: the connection ends with the answer
-                raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
-                                   "(STRATA_MAX_BODY_MIB raises the limit)")
-            return self.rfile.read(length)
+                raw = self._read_chunked(limit)
+            else:
+                try:
+                    length = int(self.headers.get("Content-Length", 0))
+                except ValueError:
+                    raise BadBody(400, "invalid Content-Length") from None
+                if length < 0:
+                    raise BadBody(400, "invalid Content-Length")
+                if length > limit:
+                    self.close_connection = True               # the body is not read: the connection ends with the answer
+                    raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
+                                       "(STRATA_MAX_BODY_MIB raises the limit)")
+                raw = self.rfile.read(length)
+            return decode_gzip_body(raw, limit) if encoding == "gzip" else raw
 
         def _drain_body(self):
             """An answer sent before the body was read (a 401, a 403, /load, a method with no handler) must not close
@@ -8969,7 +8975,7 @@ def make_handler(svc: Service):
             # the headers the preflight asks for (SDKs add their own; "*" does not cover Authorization)
             asked = self.headers.get("Access-Control-Request-Headers")
             self.send_header("Access-Control-Allow-Headers",
-                             asked or "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta")
+                             asked or "Authorization, Content-Type, Content-Encoding, x-api-key, anthropic-version, anthropic-beta")
             self.send_header("Access-Control-Max-Age", "600")
 
         def do_OPTIONS(self):
@@ -9457,8 +9463,9 @@ def make_handler(svc: Service):
         def do_POST(self):
             try:
                 self._post()
-            except BadBody as e:                              # #893: a malformed or oversized chunked body
-                self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
+            except BadBody as e:                              # #893: malformed, oversized or unsupported request body
+                self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}},
+                           headers=e.headers)
 
         def _post(self):
             if not self._authorized():

@@ -2,6 +2,7 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { createGunzip } from 'node:zlib';
 import { whichCommand } from './platform-paths.mjs';
 
 export const exec = promisify(execFile);
@@ -10,12 +11,13 @@ export const nowIso = () => new Date().toISOString();
 export const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
 export const round = (n, d = 1) => Number(n.toFixed(d));
 
-export function json(res, status, body) {
+export function json(res, status, body, extraHeaders = null) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(payload),
     'cache-control': 'no-store',
+    ...(extraHeaders ?? {}),
   });
   res.end(payload);
 }
@@ -64,18 +66,87 @@ export function badRequest(res) {
   res.end(payload);
 }
 
-export class InvalidJsonError extends Error {}
+export class RequestBodyError extends Error {
+  constructor(status, message, { code = 'invalid_request', headers = null } = {}) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.headers = headers;
+  }
+}
+
+export class InvalidJsonError extends RequestBodyError {
+  constructor(message = 'Body must be JSON') {
+    super(400, message, { code: 'invalid_json' });
+  }
+}
+
+function parseContentEncoding(headers) {
+  const raw = headers?.['content-encoding'];
+  if (!raw) return 'identity';
+  const parts = (Array.isArray(raw) ? raw : [String(raw)])
+    .flatMap(v => String(v).split(','))
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean);
+  const codings = parts.filter(c => c !== 'identity');
+  if (!codings.length) return 'identity';
+  if (codings.length === 1 && (codings[0] === 'gzip' || codings[0] === 'x-gzip')) return 'gzip';
+  throw new RequestBodyError(415, `Unsupported Content-Encoding: ${parts.join(', ')} (supported: gzip)`, {
+    code: 'unsupported_content_encoding',
+    headers: { 'accept-encoding': 'gzip' },
+  });
+}
+
+function gunzipBounded(buf, limit) {
+  if (!buf.length) return Promise.resolve(buf);
+  return new Promise((resolve, reject) => {
+    const gunzip = createGunzip();
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    const fail = err => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    gunzip.on('data', chunk => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > limit) {
+        const err = new RequestBodyError(413, 'Request body too large', { code: 'request_too_large' });
+        gunzip.destroy(err);
+        fail(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    gunzip.on('error', err => {
+      if (err instanceof RequestBodyError) fail(err);
+      else fail(new RequestBodyError(400, 'Malformed gzip request body', { code: 'invalid_gzip' }));
+    });
+    gunzip.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    gunzip.end(buf);
+  });
+}
 
 export async function readBody(req, limit = 4 * 1024 * 1024) {
+  const encoding = parseContentEncoding(req.headers);
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > limit) throw new Error('Request body too large');
+    if (size > limit) throw new RequestBodyError(413, 'Request body too large', { code: 'request_too_large' });
     chunks.push(chunk);
   }
   if (!chunks.length) return {};
-  const raw = Buffer.concat(chunks).toString('utf8');
+  const buf = Buffer.concat(chunks);
+  const decoded = encoding === 'gzip' ? await gunzipBounded(buf, limit) : buf;
+  if (!decoded.length) return {};
+  const raw = decoded.toString('utf8');
   try {
     return JSON.parse(raw);
   } catch {

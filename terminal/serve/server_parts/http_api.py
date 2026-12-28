@@ -10,6 +10,7 @@ import re
 import socket
 import socketserver
 import sys
+import zlib
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from strata_control import engine_component
@@ -20,11 +21,69 @@ from serve.server_parts.base import LOOPBACK_NAMES
 
 
 class BadBody(Exception):
-    """A request body that cannot be read (a malformed or oversized chunked body): the status and the sentence."""
+    """A request body that cannot be read (malformed, oversized or unsupported encoding): status, sentence and optional
+    response headers."""
 
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, headers: dict | None = None):
         super().__init__(message)
         self.status = status
+        self.headers = headers
+
+
+def parse_content_encoding(values) -> str:
+    """Return 'identity' or 'gzip' for the request's Content-Encoding header(s), or raise BadBody(415)."""
+    if not values:
+        return "identity"
+    raw_list = [values] if isinstance(values, str) else list(values)
+    encodings = [
+        part.strip().lower()
+        for raw in raw_list
+        for part in str(raw).split(",")
+        if part.strip()
+    ]
+    codings = [enc for enc in encodings if enc != "identity"]
+    if not codings:
+        return "identity"
+    if codings in (["gzip"], ["x-gzip"]):
+        return "gzip"
+    raise BadBody(
+        415,
+        f"unsupported Content-Encoding: {', '.join(encodings)} (supported: gzip)",
+        headers={"Accept-Encoding": "gzip"},
+    )
+
+
+def decode_gzip_body(raw: bytes, limit: int) -> bytes:
+    """Decompress a Content-Encoding: gzip request body (including multi-member streams) without ever allocating past
+    `limit` bytes. Raises BadBody(413) past `limit` and BadBody(400) on malformed or truncated gzip data."""
+    if not raw:
+        return b""
+    parts: list[bytes] = []
+    total = 0
+    view = raw
+    while view:
+        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        buf = view
+        view = b""
+        try:
+            while buf:
+                step = min(limit - total + 1, 1 << 20)
+                chunk = dec.decompress(buf, step)
+                total += len(chunk)
+                if total > limit:
+                    raise BadBody(413, f"the decompressed request body is larger than {limit >> 20} MiB "
+                                       "(STRATA_MAX_BODY_MIB raises the limit)")
+                if chunk:
+                    parts.append(chunk)
+                if dec.eof:
+                    view = dec.unused_data
+                    break
+                buf = dec.unconsumed_tail
+            if not dec.eof:
+                raise BadBody(400, "malformed or truncated gzip request body")
+        except zlib.error:
+            raise BadBody(400, "malformed gzip request body") from None
+    return b"".join(parts)
 
 
 def anthropic_error_type(code: int, current) -> str:
