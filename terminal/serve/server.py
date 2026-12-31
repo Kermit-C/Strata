@@ -1713,10 +1713,29 @@ class StrataEngine:
             pn = prefix.get("tokens")
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
-        # "strata_evict": opt-in per-request lightweight QSA block eviction + ReSink seam regeneration.
+        # Live Responses Extension v1 `kv_compression` (primary) and legacy `strata_evict` (alias):
+        # opt-in per-request lightweight QSA block eviction + ReSink seam regeneration.
         # Absent = 100% stock engine behavior.
+        kv_comp = sampling.get("kv_compression")
         evict = sampling.get("strata_evict")
-        if isinstance(evict, dict) and not split:
+        if isinstance(kv_comp, dict) and not split:
+            policy_raw = kv_comp.get("policy")
+            policy_map = {"off": 0, "sliding_window": 1, "visual_priority": 2}
+            if isinstance(policy_raw, str) and policy_raw.lower() in policy_map:
+                keys += f" evict_mode={policy_map[policy_raw.lower()]}"
+            kv_vis = kv_comp.get("keep_recent_images")
+            if isinstance(kv_vis, int) and not isinstance(kv_vis, bool) and 0 <= kv_vis <= 32:
+                keys += f" evict_vis={kv_vis}"
+            kv_ratio = kv_comp.get("retain_ratio")
+            if isinstance(kv_ratio, (int, float)) and not isinstance(kv_ratio, bool) and 0.0 <= float(kv_ratio) <= 1.0:
+                keys += f" evict_ratio={float(kv_ratio):.4f}"
+            kv_win = kv_comp.get("keep_recent_tokens")
+            if isinstance(kv_win, int) and not isinstance(kv_win, bool) and 64 <= kv_win <= 262144:
+                keys += f" evict_win={kv_win}"
+            rs = kv_comp.get("preserve_coherence")
+            if isinstance(rs, bool):
+                keys += f" resink={1 if rs else 0}"
+        elif isinstance(evict, dict) and not split:
             mode_raw = evict.get("mode")
             mode_map = {"off": 0, "window": 1, "vis_qsa_snap": 2, "vis_snapkv": 2}
             if isinstance(mode_raw, str) and mode_raw.lower() in mode_map:
@@ -9454,6 +9473,35 @@ def make_handler(svc: Service):
                         slots = [{"id": 0, "n_ctx": svc.reported_ctx(), "is_processing": busy,
                                   "n_prompt_tokens": in_use}]
                     self._json(200, slots if loaded else [])
+            elif path == "/v1/capabilities":
+                if self._authorized():
+                    prefix_store = getattr(svc, "prefix_store", None)
+                    store_on = bool(prefix_store is not None and prefix_store.enabled)
+                    is_split = bool(getattr(svc.engine, "split", False))
+                    self._json(
+                        200,
+                        {
+                            "spec": responses_api.LIVE_RESPONSES_SPEC,
+                            "endpoint": "/v1/responses",
+                            "capabilities": {
+                                "prefix_only_store": store_on,
+                                "prefix_boundary_hint": True,
+                                "request_gzip": True,
+                                "kv_compression": not is_split,
+                                "omit_inherited_preamble": store_on,
+                            },
+                            "reasoning_efforts": ["none", "low", "medium", "high"],
+                            "backend": {
+                                "engine": "strata",
+                                "model": svc.model,
+                            },
+                            "recommended_context": {
+                                "eviction_mode": "client_compaction" if is_split else "engine_managed",
+                                "max_live_image_dim": 1248,
+                            },
+                        },
+                        headers={responses_api.LIVE_RESPONSES_HEADER: responses_api.LIVE_RESPONSES_VERSION},
+                    )
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
@@ -9868,12 +9916,15 @@ def make_handler(svc: Service):
                   if shared else "[strata] other apps use their own settings again", flush=True)
             self._json(200, {"shared": bool(shared), "defaults": shared})
 
-        def _sse(self):
+        def _sse(self, headers=None):
             self._note(http_status=200)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
+            if headers:
+                for k, v in headers.items():
+                    self.send_header(k, str(v))
             self._cors()
             self.end_headers()
             # (#4271) a stuck write ends as OSError: disconnected.  The connection's own PEER_STALL_S deadline stays the
@@ -10202,8 +10253,12 @@ def make_handler(svc: Service):
                     return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
                 except ValueError as e:                      # the engine's ERR line
                     return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
-                return self._json(200, result)
-            self._sse()
+                return self._json(
+                    200,
+                    result,
+                    headers={responses_api.LIVE_RESPONSES_HEADER: responses_api.LIVE_RESPONSES_VERSION},
+                )
+            self._sse(headers={responses_api.LIVE_RESPONSES_HEADER: responses_api.LIVE_RESPONSES_VERSION})
             last = time.monotonic()
 
             def send(e):
@@ -10352,12 +10407,26 @@ def make_handler(svc: Service):
                 tools = tools + [t for t in found if t["name"] not in names]
                 names = {**found_names, **names}
             include = req.get("include") if isinstance(req.get("include"), list) else []
+            inherited_items = len(prefix_res.parent_snapshot.frozen_items) if prefix_res.parent_snapshot is not None else 0
+            kv_applied = bool(
+                (isinstance(req.get("kv_compression"), dict) and req["kv_compression"].get("policy") not in (None, "off"))
+                or (isinstance(req.get("strata_evict"), dict) and req["strata_evict"].get("mode") not in (None, 0, "off"))
+            )
+            pc_status = None
+            if pending_snapshot is not None or inherited_items > 0 or kv_applied:
+                pc_status = {
+                    "store_scope": "prefix_only" if pending_snapshot is not None else "full",
+                    "stored_prefix_items": len(pending_snapshot.frozen_items) if pending_snapshot is not None else 0,
+                    "inherited_items": inherited_items,
+                    "kv_compression_applied": kv_applied,
+                }
             asm = responses_api.Assembler(
                 req, svc.model_for(req), len(ids), names,
                 "reasoning.encrypted_content" in include, validator is not None,
                 store=(pending_snapshot is not None),
                 previous_response_id=prefix_res.parent_id,
                 response_id=(pending_snapshot.response_id if pending_snapshot is not None else None),
+                prompt_cache_status=pc_status,
             )
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
             return ids, thinking, tools, max_new, asm, validator, req, force, pending_snapshot, prefix_res.parent_id

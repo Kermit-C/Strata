@@ -2268,5 +2268,93 @@ class ResponsesPrefixStore(Server):
             self.assertEqual(len(enc_calls), 6)
 
 
+class LiveResponsesV1(Server):
+    """Live Responses Extension v1 (`prompt_cache`, `kv_compression`, `GET /v1/capabilities`)."""
+
+    def test_capabilities_endpoint_and_headers(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/v1/capabilities")
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.getheader("X-Live-Responses-Spec"), "1")
+            self.assertEqual(body["spec"], "live-responses/v1")
+            self.assertEqual(body["endpoint"], "/v1/responses")
+            self.assertTrue(body["capabilities"]["prefix_only_store"])
+            self.assertTrue(body["capabilities"]["prefix_boundary_hint"])
+            self.assertTrue(body["capabilities"]["request_gzip"])
+            self.assertTrue(body["capabilities"]["kv_compression"])
+            self.assertTrue(body["capabilities"]["omit_inherited_preamble"])
+            self.assertEqual(body["backend"]["engine"], "strata")
+            self.assertEqual(body["recommended_context"]["eviction_mode"], "engine_managed")
+        finally:
+            conn.close()
+
+    def test_prompt_cache_root_delta_and_store_scope(self):
+        # Turn 1: canonical prompt_cache with store_scope=prefix_only
+        code, r1 = self.post({
+            "model": "m",
+            "store": True,
+            "instructions": "System L1",
+            "input": [
+                {"role": "user", "content": "Frozen turn 1"},
+                {"role": "user", "content": "Volatile L3-1"},
+            ],
+            "prompt_cache": {
+                "key": "sess-v1",
+                "prefix_items": 1,
+                "store_scope": "prefix_only",
+            },
+        })
+        self.assertEqual((code, r1["store"]), (200, True))
+        self.assertEqual(r1["prompt_cache_status"]["store_scope"], "prefix_only")
+        self.assertEqual(r1["prompt_cache_status"]["stored_prefix_items"], 1)
+        self.assertEqual(r1["prompt_cache_status"]["inherited_items"], 0)
+
+        # Turn 2: delta omitting instructions, inheriting from Turn 1
+        code, r2 = self.post({
+            "model": "m",
+            "store": True,
+            "previous_response_id": r1["id"],
+            "input": [
+                {"role": "user", "content": "Frozen turn 2"},
+                {"role": "user", "content": "Volatile L3-2"},
+            ],
+            "prompt_cache": {
+                "prefix_items": 1,
+                "store_scope": "prefix_only",
+            },
+        })
+        self.assertEqual((code, r2["store"]), (200, True))
+        self.assertEqual(r2["previous_response_id"], r1["id"])
+        self.assertEqual(r2["prompt_cache_status"]["inherited_items"], 1)
+        self.assertEqual(r2["prompt_cache_status"]["stored_prefix_items"], 2)
+
+        # store_scope="full" on root does NOT create a prefix_only snapshot
+        code, r_full = self.post({
+            "model": "m",
+            "store": True,
+            "instructions": "System L1",
+            "input": [
+                {"role": "user", "content": "Frozen"},
+                {"role": "user", "content": "Live"},
+            ],
+            "prompt_cache": {"prefix_items": 1, "store_scope": "full"},
+        })
+        self.assertEqual((code, r_full["store"]), (200, False))
+
+        # store_scope="full" rejected when chaining with store=true
+        code, r_bad = self.post({
+            "model": "m",
+            "store": True,
+            "previous_response_id": r1["id"],
+            "input": [{"role": "user", "content": "Live"}],
+            "prompt_cache": {"prefix_items": 0, "store_scope": "full"},
+        })
+        self.assertEqual(code, 400)
+        self.assertEqual(r_bad["error"]["param"], "prompt_cache.store_scope")
+
+
 if __name__ == "__main__":
     unittest.main()

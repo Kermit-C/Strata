@@ -38,6 +38,9 @@ import uuid
 from serve.frontend import Event, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
+LIVE_RESPONSES_SPEC = "live-responses/v1"
+LIVE_RESPONSES_HEADER = "X-Live-Responses-Spec"
+LIVE_RESPONSES_VERSION = "1"
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
                 "code_interpreter", "image_generation", "local_shell", "mcp", "tool_search")
 CLIENT_TOOL_SEARCH = "tool_search"                # the template name of a client-side tool_search (it has none)
@@ -363,22 +366,55 @@ def _normalize_input_items(req: dict) -> list[dict]:
     return raw_input
 
 
-def map_strata_prefix(req: dict, messages: list[dict], *, formatted_messages: list[dict] | None = None) -> dict | None:
-    """Translate a `/v1/responses` `strata_prefix` spec into the internal `messages` spec for `Service.resolve_prefix()`.
+def _validate_prompt_cache_spec(spec) -> tuple[dict | None, str]:
+    """Validate Live Responses Extension v1 `prompt_cache` and return `(internal_prefix_spec, store_scope)`."""
+    if not isinstance(spec, dict):
+        raise ResponsesError("prompt_cache must be an object", "prompt_cache")
+    key = spec.get("key")
+    if key is not None and (not isinstance(key, str) or len(key) > 64):
+        raise ResponsesError("prompt_cache.key must be a string of at most 64 characters", "prompt_cache.key")
+    store_scope = spec.get("store_scope", "full")
+    if store_scope not in ("full", "prefix_only"):
+        raise ResponsesError('prompt_cache.store_scope must be "full" or "prefix_only"', "prompt_cache.store_scope")
+    retention = spec.get("retention", "in_memory")
+    if retention not in ("in_memory", "24h"):
+        raise ResponsesError('prompt_cache.retention must be "in_memory" or "24h"', "prompt_cache.retention")
+    prefix_items = spec.get("prefix_items")
+    if prefix_items is not None:
+        if not isinstance(prefix_items, int) or isinstance(prefix_items, bool) or prefix_items < 0:
+            raise ResponsesError("prompt_cache.prefix_items: a whole number (0 or more)", "prompt_cache.prefix_items")
+        return {"input_items": prefix_items}, store_scope
+    return None, store_scope
 
-    Accepts `{"input_items": K}` (recommended) and its alias `{"messages": K}`, mapping `instructions` +
-    `input[0..K)` onto the converted `messages` list (handling prepended `instructions`, merged leading
-    system/developer items, merged reasoning/function_call turns, skipped `additional_tools`, tool-output
-    images, and an optional leading system directive inserted by `prepare_format`).
+
+def extract_prefix_spec(req: dict) -> tuple[dict | None, str, str]:
+    """Resolve canonical `prompt_cache` or legacy `strata_prefix` -> `(spec, store_scope, source_param)`."""
+    raw_pc = req.get("prompt_cache")
+    if raw_pc is not None:
+        spec, scope = _validate_prompt_cache_spec(raw_pc)
+        return spec, scope, "prompt_cache"
+    raw_legacy = req.get("strata_prefix")
+    if raw_legacy is not None:
+        _validate_strata_prefix_spec(raw_legacy)
+        return raw_legacy, "prefix_only", "strata_prefix"
+    return None, "full", "strata_prefix"
+
+
+def map_strata_prefix(req: dict, messages: list[dict], *, formatted_messages: list[dict] | None = None) -> dict | None:
+    """Translate a `/v1/responses` `prompt_cache` or legacy `strata_prefix` spec into `{"messages": M}` for `Service.resolve_prefix()`.
+
+    Accepts canonical `prompt_cache: {"prefix_items": K}` as well as legacy `strata_prefix: {"input_items": K}` /
+    `{"messages": K}`, mapping `instructions` + `input[0..K)` onto the converted `messages` list (handling prepended
+    `instructions`, merged leading system/developer items, merged reasoning/function_call turns, skipped
+    `additional_tools`, tool-output images, and an optional leading system directive inserted by `prepare_format`).
 
     Also passes through `{"tokens": N}` and `{"message": I, "chars": N}` unchanged after shape validation.
-    Returns `None` when `strata_prefix` is absent, `{}` when a valid item cut cannot form a usable message-boundary
+    Returns `None` when neither is present, `{}` when a valid item cut cannot form a usable message-boundary
     prefix (logged, never refused), or raises `ResponsesError` (HTTP 400) for malformed fields.
     """
-    spec = req.get("strata_prefix")
+    spec, _scope, _param = extract_prefix_spec(req)
     if spec is None:
         return None
-    _validate_strata_prefix_spec(spec)
     if "input_items" not in spec and "messages" not in spec:
         return dict(spec)
 
@@ -946,9 +982,10 @@ class PrefixSnapshotStore:
 
 
 def resolve_prefix_request(req: dict, store: PrefixSnapshotStore | None, model: str) -> PrefixResolution:
-    """Resolve `previous_response_id` + `store` + `strata_prefix` into a full logical request for the stateless path."""
+    """Resolve `previous_response_id` + `store` + `prompt_cache` (or legacy `strata_prefix`) into a full logical request."""
     prev_id = req.get("previous_response_id")
     store_on = store is not None and store.enabled
+    spec, store_scope, source_param = extract_prefix_spec(req)
     if prev_id:
         if not store_on:
             raise ResponsesError("this server keeps no responses (stateless): send the whole conversation in input "
@@ -982,27 +1019,32 @@ def resolve_prefix_request(req: dict, store: PrefixSnapshotStore | None, model: 
             raise ResponsesError("input must contain at least one item when using previous_response_id", "input")
 
         wants_store = req.get("store") is True
-        spec = req.get("strata_prefix")
         if spec is None:
             if wants_store:
                 raise ResponsesError(
-                    'strata_prefix: {"input_items": K} is required with store=true and previous_response_id',
-                    "strata_prefix",
+                    'prompt_cache: {"prefix_items": K, "store_scope": "prefix_only"} (or strata_prefix) '
+                    "is required with store=true and previous_response_id",
+                    source_param,
                 )
             rel_cut = 0
         else:
-            _validate_strata_prefix_spec(spec)
+            if wants_store and store_scope != "prefix_only":
+                raise ResponsesError(
+                    'prompt_cache.store_scope must be "prefix_only" when chaining with store=true',
+                    "prompt_cache.store_scope",
+                )
             if "input_items" not in spec and "messages" not in spec:
                 raise ResponsesError(
-                    'strata_prefix with previous_response_id requires {"input_items": K} (or {"messages": K})',
-                    "strata_prefix",
+                    f'{source_param} with previous_response_id requires {{"input_items": K}} (or {{"messages": K}})',
+                    source_param,
                 )
             key = "input_items" if "input_items" in spec else "messages"
             rel_cut = spec[key]
             if rel_cut >= len(delta_items):
+                err_param = "prompt_cache.prefix_items" if source_param == "prompt_cache" else f"strata_prefix.{key}"
                 raise ResponsesError(
-                    f"strata_prefix.{key}={rel_cut} must be less than the number of delta input items ({len(delta_items)})",
-                    f"strata_prefix.{key}",
+                    f"{err_param}={rel_cut} must be less than the number of delta input items ({len(delta_items)})",
+                    err_param,
                 )
 
         full_input = list(parent.frozen_items) + list(delta_items)
@@ -1014,6 +1056,7 @@ def resolve_prefix_request(req: dict, store: PrefixSnapshotStore | None, model: 
             "input": full_input,
             "strata_prefix": {"input_items": abs_cut},
         }
+        effective_req.pop("prompt_cache", None)
         delta_frozen = tuple(copy.deepcopy(delta_items[:rel_cut])) if (wants_store and rel_cut > 0) else ()
         return PrefixResolution(
             req=effective_req,
@@ -1024,10 +1067,8 @@ def resolve_prefix_request(req: dict, store: PrefixSnapshotStore | None, model: 
             strict_prefix=True,
         )
 
-    wants_store = req.get("store") is True and store_on
-    spec = req.get("strata_prefix")
+    wants_store = req.get("store") is True and store_on and store_scope == "prefix_only"
     if wants_store and isinstance(spec, dict) and set(spec) in ({"input_items"}, {"messages"}):
-        _validate_strata_prefix_spec(spec)
         key = "input_items" if "input_items" in spec else "messages"
         cut = spec[key]
         raw_input = req.get("input")
@@ -1125,7 +1166,7 @@ class Assembler:
 
     def __init__(self, req: dict, model: str, prompt_tokens: int, names: dict, encrypted: bool,
                  json_mode: bool = False, *, store: bool = False, previous_response_id: str | None = None,
-                 response_id: str | None = None):
+                 response_id: str | None = None, prompt_cache_status: dict | None = None):
         self.names, self.encrypted, self.json_mode = names, encrypted, json_mode
         self.prompt_tokens = prompt_tokens
         self.seq = 0
@@ -1145,6 +1186,8 @@ class Assembler:
             "tool_choice": req.get("tool_choice", "auto"), "tools": req.get("tools") or [],
             "top_p": req.get("top_p"), "truncation": "disabled", "usage": None, "user": None,
             "metadata": req.get("metadata") or {}}
+        if prompt_cache_status is not None:
+            self.response["prompt_cache_status"] = prompt_cache_status
 
     # --- events
     def event(self, kind, **data) -> dict:

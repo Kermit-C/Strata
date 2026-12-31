@@ -70,6 +70,34 @@ class StrataEvictSamplingKeys(unittest.TestCase):
         })
         self.assertEqual(keys, "")
 
+    def test_serializes_canonical_kv_compression_and_prefers_over_legacy(self):
+        keys = StrataEngine.sampling_keys({
+            "kv_compression": {
+                "policy": "visual_priority",
+                "keep_recent_images": 1,
+                "retain_ratio": 0.15,
+                "keep_recent_tokens": 2048,
+                "preserve_coherence": True,
+            },
+            "strata_evict": {
+                "mode": "window",
+                "window_tokens": 8192,
+            },
+        })
+        self.assertEqual(
+            keys,
+            " evict_mode=2 evict_vis=1 evict_ratio=0.1500 evict_win=2048 resink=1",
+        )
+        keys_win = StrataEngine.sampling_keys({
+            "kv_compression": {"policy": "sliding_window", "keep_recent_tokens": 4096},
+        })
+        self.assertEqual(keys_win, " evict_mode=1 evict_win=4096")
+        keys_split = StrataEngine.sampling_keys(
+            {"kv_compression": {"policy": "visual_priority", "preserve_coherence": True}},
+            split=True,
+        )
+        self.assertEqual(keys_split, "")
+
 
 if __name__ == "__main__":
     unittest.main()
