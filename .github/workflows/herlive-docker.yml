@@ -49,8 +49,8 @@ jobs:
         shell: bash
         run: |
           choice="${{ inputs.flavors || 'both' }}"
-          cuda13='{"flavor":"cuda13","devel":"nvidia/cuda:13.2.1-devel-ubuntu24.04","runtime":"nvidia/cuda:13.2.1-runtime-ubuntu24.04","cuda_archs":"80-real;86-real;89-real;90-real;120-real;120a-real","vit_archs":"75-real;80-real;86-real;89-real;90-real;120-real","is_latest":true}'
-          cuda12='{"flavor":"cuda12","devel":"nvidia/cuda:12.8.2-devel-ubuntu24.04","runtime":"nvidia/cuda:12.8.2-runtime-ubuntu24.04","cuda_archs":"80-real;86-real;89-real;90-real","vit_archs":"75-real;80-real;86-real;89-real;90-real","is_latest":false}'
+          cuda13='{"flavor":"cuda13","devel":"nvidia/cuda:13.0.3-devel-ubuntu24.04","cuda_archs":"80-real;86-real;89-real;90-real;120-real;120a-real;120-virtual","vit_archs":"75-real;80-real;86-real;89-real;90-real;120-real;120-virtual","is_latest":true}'
+          cuda12='{"flavor":"cuda12","devel":"nvidia/cuda:12.8.2-devel-ubuntu24.04","cuda_archs":"80-real;86-real;89-real;90-real;90-virtual","vit_archs":"75-real;80-real;86-real;89-real;90-real;90-virtual","is_latest":false}'
           case "$choice" in
             cuda13) echo "matrix={\"include\":[$cuda13]}" >> "$GITHUB_OUTPUT" ;;
             cuda12) echo "matrix={\"include\":[$cuda12]}" >> "$GITHUB_OUTPUT" ;;
@@ -140,7 +140,6 @@ jobs:
           # Cap nvcc parallel jobs to 2 on 16 GB GitHub runners to avoid OOM in native_mmvq.cu / iq_kernels.cu.
           build-args: |
             CUDA_DEVEL_IMAGE=${{ matrix.devel }}
-            CUDA_RUNTIME_IMAGE=${{ matrix.runtime }}
             CUDA_ARCHS=${{ matrix.cuda_archs }}
             VIT_ARCHS=${{ matrix.vit_archs }}
             BUILD_JOBS=2
@@ -157,6 +156,6 @@ jobs:
           {
             echo "### HerLive Strata (${{ matrix.flavor }})"
             echo "- Image: \`${{ steps.meta.outputs.ghcr_image }}\`"
-            echo "- CUDA devel/runtime: \`${{ matrix.devel }}\` -> \`${{ matrix.runtime }}\`"
+            echo "- CUDA devel: \`${{ matrix.devel }}\` -> slim \`ubuntu:24.04\` runtime"
             echo "- CUDA_ARCHS: \`${{ matrix.cuda_archs }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
