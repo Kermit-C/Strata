@@ -1,0 +1,162 @@
+name: HerLive Strata Docker Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      flavors:
+        description: "CUDA flavors to build: both, cuda13, or cuda12"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - cuda13
+          - cuda12
+      push:
+        description: "Push built images to GHCR (and optional Aliyun ACR mirror)"
+        required: true
+        default: true
+        type: boolean
+      tag_suffix:
+        description: "Optional version tag prefix (e.g. v1 -> v1-cuda13; empty pushes :cuda13 / :latest)"
+        required: false
+        default: ""
+        type: string
+  push:
+    branches:
+      - release/herlive
+    paths:
+      - "engine/**"
+      - "terminal/**"
+      - "deploy/herlive/**"
+      - ".github/workflows/herlive-docker.yml"
+
+concurrency:
+  group: herlive-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - id: set
+        shell: bash
+        run: |
+          choice="${{ inputs.flavors || 'both' }}"
+          cuda13='{"flavor":"cuda13","devel":"nvidia/cuda:13.2.1-devel-ubuntu24.04","runtime":"nvidia/cuda:13.2.1-runtime-ubuntu24.04","cuda_archs":"80-real;86-real;89-real;90-real;120-real;120a-real","vit_archs":"75-real;80-real;86-real;89-real;90-real;120-real","is_latest":true}'
+          cuda12='{"flavor":"cuda12","devel":"nvidia/cuda:12.8.2-devel-ubuntu24.04","runtime":"nvidia/cuda:12.8.2-runtime-ubuntu24.04","cuda_archs":"80-real;86-real;89-real;90-real","vit_archs":"75-real;80-real;86-real;89-real;90-real","is_latest":false}'
+          case "$choice" in
+            cuda13) echo "matrix={\"include\":[$cuda13]}" >> "$GITHUB_OUTPUT" ;;
+            cuda12) echo "matrix={\"include\":[$cuda12]}" >> "$GITHUB_OUTPUT" ;;
+            *)      echo "matrix={\"include\":[$cuda13,$cuda12]}" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+  build:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space for CUDA devel layers
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift || true
+          docker system prune -af >/dev/null 2>&1 || true
+          df -h /
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compute image tags
+        id: meta
+        env:
+          OWNER: ${{ github.repository_owner }}
+          FLAVOR: ${{ matrix.flavor }}
+          IS_LATEST: ${{ matrix.is_latest }}
+          TAG_SUFFIX: ${{ inputs.tag_suffix || '' }}
+          SHA: ${{ github.sha }}
+          ACR_IMAGE: ${{ secrets.ALIYUN_ACR_IMAGE }}
+        run: |
+          owner_lc="$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')"
+          short_sha="${SHA:0:9}"
+          ghcr_base="ghcr.io/${owner_lc}/strata-herlive"
+          tags=("${ghcr_base}:${FLAVOR}" "${ghcr_base}:${FLAVOR}-${short_sha}")
+          if [ "$IS_LATEST" = "true" ]; then
+            tags+=("${ghcr_base}:latest")
+          fi
+          if [ -n "$TAG_SUFFIX" ]; then
+            tags+=("${ghcr_base}:${TAG_SUFFIX}-${FLAVOR}")
+          fi
+          if [ -n "$ACR_IMAGE" ]; then
+            tags+=("${ACR_IMAGE}:${FLAVOR}" "${ACR_IMAGE}:${FLAVOR}-${short_sha}")
+            if [ "$IS_LATEST" = "true" ]; then
+              tags+=("${ACR_IMAGE}:latest")
+            fi
+            if [ -n "$TAG_SUFFIX" ]; then
+              tags+=("${ACR_IMAGE}:${TAG_SUFFIX}-${FLAVOR}")
+            fi
+            echo "acr_registry=${ACR_IMAGE%%/*}" >> "$GITHUB_OUTPUT"
+          fi
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "${tags[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "ghcr_image=${ghcr_base}:${FLAVOR}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        if: ${{ github.event_name == 'push' || inputs.push }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to optional Aliyun ACR mirror
+        if: ${{ (github.event_name == 'push' || inputs.push) && steps.meta.outputs.acr_registry != '' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.meta.outputs.acr_registry }}
+          username: ${{ secrets.ALIYUN_ACR_USERNAME }}
+          password: ${{ secrets.ALIYUN_ACR_PASSWORD }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/herlive/Dockerfile
+          push: ${{ github.event_name == 'push' || inputs.push }}
+          tags: ${{ steps.meta.outputs.tags }}
+          # Cap nvcc parallel jobs to 2 on 16 GB GitHub runners to avoid OOM in native_mmvq.cu / iq_kernels.cu.
+          build-args: |
+            CUDA_DEVEL_IMAGE=${{ matrix.devel }}
+            CUDA_RUNTIME_IMAGE=${{ matrix.runtime }}
+            CUDA_ARCHS=${{ matrix.cuda_archs }}
+            VIT_ARCHS=${{ matrix.vit_archs }}
+            BUILD_JOBS=2
+          cache-from: type=gha,scope=herlive-strata-${{ matrix.flavor }}
+          cache-to: type=gha,mode=max,scope=herlive-strata-${{ matrix.flavor }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.description=Strata (HerLive Edition) with Live Responses Extension v1 (${{ matrix.flavor }})
+
+      - name: Job summary
+        if: ${{ always() }}
+        run: |
+          {
+            echo "### HerLive Strata (${{ matrix.flavor }})"
+            echo "- Image: \`${{ steps.meta.outputs.ghcr_image }}\`"
+            echo "- CUDA devel/runtime: \`${{ matrix.devel }}\` -> \`${{ matrix.runtime }}\`"
+            echo "- CUDA_ARCHS: \`${{ matrix.cuda_archs }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

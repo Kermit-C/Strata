@@ -1,0 +1,12 @@
+.git
+.github
+.pytest_cache
+.vscode
+app
+docs
+build*
+terminal/.venv
+**/__pycache__
+**/*.pyc
+*.gguf
+*.strata
